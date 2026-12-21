@@ -12,16 +12,24 @@ Features:
 - **Renews when the CA says so**: A daily check follows the CA's suggested renewal window ([ARI, RFC 9773](https://www.rfc-editor.org/rfc/rfc9773)), falling back to "a third of the lifetime left". This keeps working as certificate lifetimes shrink.
 - **Safe installs**: Every new certificate is checked before it is installed, and rolled back automatically if ESXi doesn't start serving it
 - **Clean removal**: Uninstalling the VIB restores the certificate you had before
-- **Can be used with any ACME CA**: [LabCA](https://github.com/hakwerk/labca) is a great example.
+- **No inbound access needed**: DNS-01 validation through [acme-dns](https://github.com/joohoi/acme-dns), RFC 2136 dynamic DNS (BIND and friends) or your own hook script
+- **Any ACME CA**: Let's Encrypt, ZeroSSL and other CAs that need External Account Binding, or a private CA such as [LabCA](https://github.com/hakwerk/labca) or step-ca. ACME profiles are supported too
+- **Dry runs**: `renew.sh dry-run` gets a certificate from a staging CA and installs nothing
 
-## How validation works (and what that means for "not exposed to the Internet")
+## How validation works
 
-Certificates are currently validated with the ACME **HTTP-01** challenge only: the CA connects to the ESXi host on **port 80** at `http://<host-fqdn>/.well-known/acme-challenge/...`.
+The CA has to see proof that you control the host name. Pick one with `CHALLENGE`:
 
-- **Let's Encrypt** (or any public CA) therefore needs the host reachable from the Internet on port 80.
-- **A private ACME CA on your LAN** (e.g. LabCA, step-ca) works without any Internet exposure, as long as the CA can reach the host.
+- **`http-01`** (default): the CA connects to the host on **port 80** at `http://<host-fqdn>/.well-known/acme-challenge/...`. Let's Encrypt therefore needs the host reachable from the Internet; a private ACME CA on your LAN only needs to reach the host.
+- **`dns-01`**: acme-esxi publishes a TXT record at `_acme-challenge.<host-fqdn>` and the CA looks it up. **Nothing needs to reach the host**, so this is the way to use Let's Encrypt for a host that is not exposed to the Internet. You need a public DNS zone for the name and one of these ways to update it (`DNS_PROVIDER`):
 
-DNS-01 validation, which removes the need for any inbound access, is planned (see the roadmap).
+| Provider | How it works | Credential on the host |
+|----------|--------------|------------------------|
+| `acme-dns` (recommended) | Register once with an [acme-dns](https://github.com/joohoi/acme-dns) server and add a CNAME from `_acme-challenge.<host-fqdn>` to the `fulldomain` it gives you. | Can change only that one TXT record. One registration covers up to two names. |
+| `rfc2136` | Dynamic DNS update (RFC 2136) signed with a TSIG key (`hmac-sha256/384/512`). Works with BIND, Knot, PowerDNS and others; not Windows DNS, which only offers GSS-TSIG. | A TSIG key. Allow it to update only `_acme-challenge` TXT records (BIND: `update-policy { grant <key> name _acme-challenge.<host-fqdn>. TXT; };`). |
+| `hook` | Runs `DNS_HOOK add\|del <fqdn> <value>` for any other provider. The script must exit 0 and return only once the record is visible to the CA. | Whatever your script uses. |
+
+Secrets reach the ACME client through its environment only, never its command line, so they don't show up in `ps`.
 
 ## Commands
 
@@ -32,7 +40,8 @@ Run on the host (SSH) as `/opt/acme-esxi/renew.sh <command>`:
 | `renew` | Renew if due. This is what the daily cron job and boot run. |
 | `force-renew` | Renew now, whatever the expiry. |
 | `status` | Show the certificate, whether it is due, the schedule and the last result. |
-| `selftest` | Check host name, tools, CA bundle, config and state directory, and that the ACME CA is reachable. |
+| `dry-run` | Get a certificate from a test CA (`DRY_RUN_DIRECTORY_URL`, by default Let's Encrypt staging when using Let's Encrypt) with the full configuration, and install nothing. |
+| `selftest` | Check host name, tools, CA bundle, config and state directory, key type and EAB settings, that the ACME CA is reachable, and for DNS-01 that the provider answers (for RFC 2136, that the server accepts the TSIG key). Changes nothing. |
 | `revert` | Re-install the certificate that was active before the last install (run it again to swap back). |
 | `uninstall` | Remove the cron job and proxy route and restore the pre-acme-esxi certificate. VIB removal runs this. |
 
@@ -40,7 +49,7 @@ Exit codes: `0` success or nothing to do, `1` failure, `2` usage error, `75` ano
 
 ## Configuration
 
-Settings are shell `KEY=value` lines in the first of these that exists:
+Settings are `KEY=value` lines in the first of these that exists:
 
 1. the file named by `$ACME_ESXI_CONFIG`
 2. `/etc/acme-esxi/renew.cfg`
@@ -48,17 +57,55 @@ Settings are shell `KEY=value` lines in the first of these that exists:
 
 **Recommended:** put the config on a datastore (option 3). The account key, certificate backups and last result are kept next to it (`STATE_DIR`). Datastores survive reboots and upgrades; whether `/etc/acme-esxi` does has not been verified yet on current ESXi releases. `selftest` and `status` warn when state is not on a datastore.
 
-All settings are optional:
+A commented example with every setting is installed as `/opt/acme-esxi/renew.cfg.example`.
+
+The file is read as **data, not run as a shell script**. Values may be quoted with `"..."` or `'...'` and followed by a `# comment`; `$(...)`, backticks and `$VARIABLES` are kept as literal text. Unknown settings are ignored with a warning. Because the file can hold credentials, it must be owned by root and not group- or world-writable (`chmod 600`), or acme-esxi refuses to read it.
+
+All settings are optional.
+
+**CA and account**
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `DIRECTORY_URL` | Let's Encrypt production | ACME directory URL. Use `https://acme-staging-v02.api.letsencrypt.org/directory` for testing. |
 | `SSL_CERT_FILE` | bundled ISRG Root X1/X2 | CA bundle used to verify the ACME server's TLS certificate **and** to recognise certificates this tool installed. For a private CA, point it at a file containing that CA's root. |
+| `CONTACT_EMAIL` | empty | Contact address registered with the CA account. |
+| `ACME_PROFILE` | empty (CA default) | Certificate profile to request, if the CA offers profiles (Let's Encrypt: `classic`, `tlsserver`, `shortlived`). An unknown profile is an error that lists the offered ones. |
+| `EAB_KID`, `EAB_HMAC_KEY` | empty | External Account Binding key id and HMAC key, for CAs that require it (ZeroSSL, some private CAs). Set both or neither. |
+| `DRY_RUN_DIRECTORY_URL` | see `dry-run` | CA used by `dry-run`. |
+| `ACCOUNTKEY` | `$STATE_DIR/account.key` | ACME account key. |
+
+**Certificate**
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `KEY_TYPE` | `rsa-2048` | `rsa-2048`, `rsa-3072`, `rsa-4096`, `ec-p256` or `ec-p384`. VMware documents only RSA keys for ESXi; EC keys are logged with a warning and are untested on real hosts. |
+| `REUSE_KEY` | `false` | `true` keeps one private key (`$STATE_DIR/domain.key`) across renewals, e.g. for key pinning. |
+| `EXTRA_SANS` | empty | More names for the certificate besides the host's FQDN, separated by spaces. |
+
+**Validation**
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `CHALLENGE` | `http-01` | `http-01` or `dns-01` (see above). |
+| `DNS_PROVIDER` | empty | `acme-dns`, `rfc2136` or `hook`. |
+| `DNS_PROPAGATION_SECONDS` | `0` | Extra wait after the records are published (for `rfc2136`, after the server shows them), for slow secondaries. |
+| `ACMEDNS_URL`, `ACMEDNS_USERNAME`, `ACMEDNS_PASSWORD`, `ACMEDNS_SUBDOMAIN` | empty | acme-dns server and the registration's credentials. |
+| `RFC2136_SERVER`, `RFC2136_PORT`, `RFC2136_PROTOCOL` | empty, `53`, `udp` | Primary server to send updates to (`udp` falls back to TCP for large answers; `tcp` always uses TCP). |
+| `RFC2136_ZONE` | empty | Zone to update. Empty: found from the server's SOA answer. |
+| `RFC2136_TSIG_NAME`, `RFC2136_TSIG_ALGORITHM`, `RFC2136_TSIG_SECRET` | empty, `hmac-sha256`, empty | TSIG key name, algorithm and base64 secret (as printed by `tsig-keygen`). |
+| `DNS_HOOK` | empty | Path to the hook script. |
+
+**Renewal and install**
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
 | `RENEW_DAYS` | empty | Empty: follow the CA's renewal window (ARI), or renew with a third of the lifetime left if the CA doesn't offer ARI. A number: renew when the certificate expires within that many days. |
 | `REGENERATE_CERT` | `true` | If issuance fails **and** the installed certificate is expired or for another host name, install a fresh self-signed certificate. A still-valid certificate is never replaced by a self-signed one. |
 | `VERIFY_SERVED_CERT` | `true` | After installing, check that port 443 serves the new certificate, and roll back if it doesn't within `VERIFY_TIMEOUT` seconds (default `120`). |
 | `STATE_DIR` | directory of the config file, else `/etc/acme-esxi` | Where the account key (`account.key`), backups (`backup/`) and `last-result` are kept. |
-| `ACCOUNTKEY` | `$STATE_DIR/account.key` | ACME account key. |
+
+When renewing its own certificate, acme-esxi tells the CA which certificate the new one replaces (ARI `replaces`), so the CA can exempt renewals from rate limits.
 
 Logs go to syslog (`daemon` facility, tag `acme-esxi`).
 
@@ -67,6 +114,8 @@ Logs go to syslog (`daemon` facility, tag `acme-esxi`).
 - The weekly cron job is replaced by a daily one at a random time.
 - An account key left in `/opt/acme-esxi` is moved to the state directory.
 - `RENEW_DAYS` no longer defaults to 30. Set it explicitly to keep a fixed renewal window.
+- The config file is no longer run as a shell script. Plain `KEY=value` lines work as before; anything that relied on shell expansion (`$(...)`, `$OTHER_VAR`) now stays literal. The file must be owned by root and not group- or world-writable.
+- New keys are RSA 2048 rather than RSA 4096 (set `KEY_TYPE=rsa-4096` to keep the old size).
 
 ## Supported versions
 
@@ -76,8 +125,8 @@ Requirements on the host are what ESXi ships: BusyBox `sh`, `openssl` and Python
 
 ## Development
 
-- `tests/e2e-pebble.sh` runs `renew.sh` end-to-end against [Pebble](https://github.com/letsencrypt/pebble) on a mocked ESXi host (Linux, root). It covers issuance, ARI-driven renewal, rollback, revert, locking, upgrade from an old install and VIB removal.
-- `python3 -m unittest discover -s tests` runs the unit tests for `acme_esxi_helper.py`.
+- `tests/e2e-pebble.sh` runs `renew.sh` end-to-end against [Pebble](https://github.com/letsencrypt/pebble) and a real BIND server on a mocked ESXi host (Linux, root; needs `bind9` and `bind9-dnsutils`). It covers HTTP-01 and DNS-01 (RFC 2136, acme-dns, hook) issuance, ARI-driven renewal and `replaces`, EAB, profiles, key options, extra names, dry runs, config parsing, rollback, revert, locking, upgrade from an old install and VIB removal.
+- `python3 -m unittest discover -s tests` runs the unit tests for `acme_esxi_helper.py` and `acme_esxi_dns.py`.
 
 Both run in CI on every push.
 

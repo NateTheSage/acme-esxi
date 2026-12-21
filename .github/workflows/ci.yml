@@ -36,7 +36,7 @@ jobs:
         run: python3 -m unittest discover -s tests -v
 
       - name: Python compatibility (ESXi's bundled Python 3.5+)
-        run: pipx run vermin --no-tips --violations -t=3.5- acme_esxi_helper.py
+        run: pipx run vermin --no-tips --violations -t=3.5- acme_esxi_helper.py acme_esxi_dns.py
 
   e2e:
     name: End-to-end (Pebble)
@@ -50,11 +50,16 @@ jobs:
         with:
           go-version: stable
 
-      - name: Install Pebble and BusyBox
+      - name: Install Pebble, BusyBox and BIND
         run: |
-          go install github.com/letsencrypt/pebble/v2/cmd/pebble@latest \
-                     github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@latest
-          sudo apt-get update -q && sudo apt-get install -y -q busybox
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@latest
+          sudo apt-get update -q && sudo apt-get install -y -q busybox bind9 bind9-dnsutils
+          # The test runs its own named on 127.0.0.1:8053 from a temporary directory,
+          # which the packaged service and its AppArmor profile would get in the way of.
+          sudo systemctl disable --now named || true
+          if [ -e /etc/apparmor.d/usr.sbin.named ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.named || true
+          fi
 
       - name: Run end-to-end test
         run: sudo PEBBLE_BIN="$(go env GOPATH)/bin" tests/e2e-pebble.sh

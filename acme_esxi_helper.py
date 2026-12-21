@@ -9,6 +9,8 @@
 #             Print "renew<TAB>reason" or "wait<TAB>reason".
 #   directory --directory-url URL
 #             Check that the ACME directory is reachable and valid.
+#   certid    --cert FILE
+#             Print the certificate's ARI CertID (for "replaces" in new orders).
 """Renewal decisions (ACME Renewal Information, RFC 9773) for acme-esxi."""
 
 import argparse
@@ -161,6 +163,8 @@ def main(argv=None):
     p_decide.add_argument("--renew-days", type=int, default=None)
     p_dir = sub.add_parser("directory")
     p_dir.add_argument("--directory-url", required=True)
+    p_certid = sub.add_parser("certid")
+    p_certid.add_argument("--cert", required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -169,6 +173,11 @@ def main(argv=None):
             print("{0}\t{1}".format(action, reason))
         elif args.command == "directory":
             print(check_directory(args.directory_url))
+        elif args.command == "certid":
+            info = cert_info(args.cert)
+            if not info["aki"]:
+                raise ValueError("certificate has no authority key identifier")
+            print(ari_cert_id(info["aki"], info["serial"]))
         else:
             parser.print_help()
             return 2

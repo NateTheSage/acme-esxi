@@ -1,0 +1,74 @@
+# acme-esxi configuration example.
+#
+# Copy to /vmfs/volumes/<datastore>/acme-esxi/renew.cfg (recommended: it
+# survives reboots, and state is kept next to it) or /etc/acme-esxi/renew.cfg,
+# then: chmod 600 renew.cfg
+#
+# The file is read as KEY=value data, never run as a shell script. Values may be
+# quoted with "..." or '...'; $(...), backticks and variables are kept literally.
+# Unknown settings are ignored with a warning. Every setting is optional.
+# Check the result with: /opt/acme-esxi/renew.sh selftest
+
+# --- CA ---------------------------------------------------------------------------
+# Default: Let's Encrypt production. For a private CA, set its directory URL and
+# point SSL_CERT_FILE at a file that holds its root certificate.
+#DIRECTORY_URL="https://acme-staging-v02.api.letsencrypt.org/directory"
+#SSL_CERT_FILE="/vmfs/volumes/datastore1/acme-esxi/my-ca.pem"
+#CONTACT_EMAIL="admin@example.com"
+#ACME_PROFILE="tlsserver"
+# External Account Binding, for CAs that require it (ZeroSSL, some step-ca setups):
+#EAB_KID="..."
+#EAB_HMAC_KEY="..."
+# CA used by "renew.sh dry-run". Default: Let's Encrypt staging if DIRECTORY_URL
+# is Let's Encrypt production, else DIRECTORY_URL.
+#DRY_RUN_DIRECTORY_URL=""
+
+# --- Certificate ------------------------------------------------------------------
+# rsa-2048 (default), rsa-3072, rsa-4096, ec-p256 or ec-p384. VMware documents only
+# RSA keys for ESXi; EC keys are untested on real hosts (renew.sh revert undoes it).
+#KEY_TYPE="rsa-2048"
+#REUSE_KEY=false
+# Extra names besides the host's FQDN, separated by spaces:
+#EXTRA_SANS="esxi01.lab.example.com esxi.lab.example.com"
+
+# --- Validation -------------------------------------------------------------------
+# http-01 (default): the CA connects to this host on port 80.
+# dns-01: a TXT record proves control of the name; no inbound access is needed.
+#CHALLENGE="dns-01"
+# Extra seconds to wait after publishing records, for slow secondaries:
+#DNS_PROPAGATION_SECONDS=0
+
+# dns-01, option 1: acme-dns (recommended; the host holds no credential for your zone).
+# Register once with your acme-dns server, then CNAME
+# _acme-challenge.<host fqdn> to <subdomain>.<acme-dns domain>.
+#DNS_PROVIDER="acme-dns"
+#ACMEDNS_URL="https://auth.acme-dns.io"
+#ACMEDNS_USERNAME="..."
+#ACMEDNS_PASSWORD="..."
+#ACMEDNS_SUBDOMAIN="..."
+
+# dns-01, option 2: RFC 2136 dynamic update with TSIG (BIND, Knot, PowerDNS;
+# not Windows DNS, which only offers GSS-TSIG). Scope the key to _acme-challenge records.
+#DNS_PROVIDER="rfc2136"
+#RFC2136_SERVER="192.0.2.53"
+#RFC2136_PORT=53
+#RFC2136_PROTOCOL="udp"
+#RFC2136_ZONE=""                     # empty: found from the server's SOA
+#RFC2136_TSIG_NAME="acme-esxi"
+#RFC2136_TSIG_ALGORITHM="hmac-sha256"
+#RFC2136_TSIG_SECRET="..."
+
+# dns-01, option 3: your own script, called as: <script> add|del <fqdn> <value>
+# It must exit 0, and return only once the record is visible to the CA.
+#DNS_PROVIDER="hook"
+#DNS_HOOK="/vmfs/volumes/datastore1/acme-esxi/dns-hook.sh"
+
+# --- Renewal and install ------------------------------------------------------------
+# Empty: follow the CA's renewal window (ARI), else renew with a third of the
+# lifetime left. A number: renew when fewer than that many days are left.
+#RENEW_DAYS=""
+#REGENERATE_CERT=true
+#VERIFY_SERVED_CERT=true
+#VERIFY_TIMEOUT=120
+#STATE_DIR=""
+#ACCOUNTKEY=""

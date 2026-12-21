@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 # Copyright Daniel Roesler, under MIT license, see LICENSE at github.com/diafygi/acme-tiny
-import argparse, subprocess, json, os, sys, base64, binascii, time, hashlib, re, copy, textwrap, logging
+#
+# Extended for acme-esxi (changes released under the GNU GPLv3 License):
+#   - DNS-01 challenges through acme_esxi_dns providers (hook, acme-dns, RFC 2136)
+#   - External Account Binding (RFC 8555 section 7.3.4)
+#   - ACME profiles and ARI "replaces" (RFC 9773) in new orders
+#   - Timeouts on every HTTP request
+# Secrets (EAB HMAC key, DNS credentials) are read from the environment, never argv.
+import argparse, subprocess, json, os, sys, base64, binascii, time, hashlib, hmac, re, copy, textwrap, logging
 try:
     from urllib.request import urlopen, Request # Python 3
 except ImportError: # pragma: no cover
@@ -8,12 +15,14 @@ except ImportError: # pragma: no cover
 
 DEFAULT_CA = "https://acme-v02.api.letsencrypt.org" # DEPRECATED! USE DEFAULT_DIRECTORY_URL INSTEAD
 DEFAULT_DIRECTORY_URL = "https://acme-v02.api.letsencrypt.org/directory"
+HTTP_TIMEOUT = 60
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.addHandler(logging.StreamHandler())
 LOGGER.setLevel(logging.INFO)
 
-def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check=False, directory_url=DEFAULT_DIRECTORY_URL, contact=None, check_port=None):
+def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check=False, directory_url=DEFAULT_DIRECTORY_URL, contact=None, check_port=None,
+            challenge_type="http-01", dns_provider=None, dns_wait=0, eab_kid=None, eab_hmac_key=None, profile=None, replaces=None):
     directory, acct_headers, alg, jwk = None, None, None, None # global variables
 
     # helper functions - base64 encode for jose spec
@@ -31,7 +40,7 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
     # helper function - make request and automatically parse json response
     def _do_request(url, data=None, err_msg="Error", depth=0):
         try:
-            resp = urlopen(Request(url, data=data, headers={"Content-Type": "application/jose+json", "User-Agent": "acme-tiny"}))
+            resp = urlopen(Request(url, data=data, headers={"Content-Type": "application/jose+json", "User-Agent": "acme-esxi (acme-tiny)"}), timeout=HTTP_TIMEOUT)
             resp_data, code, headers = resp.read().decode("utf8"), resp.getcode(), resp.headers
         except IOError as e:
             resp_data = e.read().decode("utf8") if hasattr(e, "read") else str(e)
@@ -40,7 +49,7 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
             resp_data = json.loads(resp_data) # try to parse json results
         except ValueError:
             pass # ignore json parsing errors
-        if depth < 100 and code == 400 and resp_data['type'] == "urn:ietf:params:acme:error:badNonce":
+        if depth < 100 and code == 400 and isinstance(resp_data, dict) and resp_data.get('type') == "urn:ietf:params:acme:error:badNonce":
             raise IndexError(resp_data) # allow 100 retrys for bad nonces
         if code not in [200, 201, 204]:
             raise ValueError("{0}:\nUrl: {1}\nData: {2}\nResponse Code: {3}\nResponse: {4}".format(err_msg, url, data, code, resp_data))
@@ -70,6 +79,18 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
             result, _, _ = _send_signed_request(url, None, err_msg)
         return result
 
+    # helper function - External Account Binding JWS over the account key (RFC 8555 7.3.4)
+    def _eab(new_account_url):
+        key = eab_hmac_key.strip().replace("+", "-").replace("/", "_").rstrip("=")
+        try:
+            mac_key = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
+        except (binascii.Error, ValueError):
+            raise ValueError("EAB_HMAC_KEY is not valid base64url")
+        protected64 = _b64(json.dumps({"alg": "HS256", "kid": eab_kid, "url": new_account_url}).encode('utf8'))
+        payload64 = _b64(json.dumps(jwk).encode('utf8'))
+        signature = hmac.new(mac_key, "{0}.{1}".format(protected64, payload64).encode('utf8'), hashlib.sha256).digest()
+        return {"protected": protected64, "payload": payload64, "signature": _b64(signature)}
+
     # parse account key to get public key
     log.info("Parsing account key...")
     out = _cmd(["openssl", "rsa", "-in", account_key, "-noout", "-text"], err_msg="OpenSSL Error")
@@ -97,17 +118,26 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
         for san in subject_alt_names.group(1).split(", "):
             if san.startswith("DNS:"):
                 domains.add(san[4:])
-    log.info(u"Found domains: {0}".format(", ".join(domains)))
+    log.info(u"Found domains: {0}".format(", ".join(sorted(domains))))
 
     # get the ACME directory of urls
     log.info("Getting directory...")
     directory_url = CA + "/directory" if CA != DEFAULT_CA else directory_url # backwards compatibility with deprecated CA kwarg
     directory, _, _ = _do_request(directory_url, err_msg="Error getting directory")
     log.info("Directory found!")
+    meta = directory.get("meta", {})
+    if profile is not None:
+        offered = meta.get("profiles", {})
+        if profile not in offered:
+            raise ValueError("The CA does not offer profile {0!r}. Offered: {1}".format(profile, ", ".join(sorted(offered)) or "none"))
+    if meta.get("externalAccountRequired") and not eab_kid:
+        raise ValueError("The CA requires External Account Binding: set EAB_KID and EAB_HMAC_KEY")
 
     # create account, update contact details (if any), and set the global key identifier
     log.info("Registering account...")
     reg_payload = {"termsOfServiceAgreed": True} if contact is None else {"termsOfServiceAgreed": True, "contact": contact}
+    if eab_kid:
+        reg_payload["externalAccountBinding"] = _eab(directory['newAccount'])
     account, code, acct_headers = _send_signed_request(directory['newAccount'], reg_payload, "Error registering")
     log.info("{0} Account ID: {1}".format("Registered!" if code == 201 else "Already registered!", acct_headers['Location']))
     if contact is not None:
@@ -116,11 +146,24 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
 
     # create a new order
     log.info("Creating new order...")
-    order_payload = {"identifiers": [{"type": "dns", "value": d} for d in domains]}
-    order, _, order_headers = _send_signed_request(directory['newOrder'], order_payload, "Error creating new order")
-    log.info("Order created!")
+    order_payload = {"identifiers": [{"type": "dns", "value": d} for d in sorted(domains)]}
+    if profile is not None:
+        order_payload["profile"] = profile
+    if replaces is not None and "renewalInfo" in directory:
+        try:
+            order, _, order_headers = _send_signed_request(directory['newOrder'], dict(order_payload, replaces=replaces), "Error creating new order")
+            log.info("Order created (replaces {0})!".format(replaces))
+        except ValueError as e:
+            # RFC 9773: a client may retry without "replaces", e.g. after alreadyReplaced
+            log.info("CA refused 'replaces' ({0}); retrying without it...".format(str(e).splitlines()[-1][:200]))
+            order, _, order_headers = _send_signed_request(directory['newOrder'], order_payload, "Error creating new order")
+            log.info("Order created!")
+    else:
+        order, _, order_headers = _send_signed_request(directory['newOrder'], order_payload, "Error creating new order")
+        log.info("Order created!")
 
     # get the authorizations that need to be completed
+    pending = []
     for auth_url in order['authorizations']:
         authorization, _, _ = _send_signed_request(auth_url, None, "Error getting challenges")
         domain = authorization['identifier']['value']
@@ -130,29 +173,59 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
             log.info("Already verified: {0}, skipping...".format(domain))
             continue
         log.info("Verifying {0}...".format(domain))
-
-        # find the http-01 challenge and write the challenge file
-        challenge = [c for c in authorization['challenges'] if c['type'] == "http-01"][0]
+        matching = [c for c in authorization['challenges'] if c['type'] == challenge_type]
+        if not matching:
+            raise ValueError("The CA offers no {0} challenge for {1}".format(challenge_type, domain))
+        challenge = matching[0]
         token = re.sub(r"[^A-Za-z0-9_\-]", "_", challenge['token'])
         keyauthorization = "{0}.{1}".format(token, thumbprint)
-        wellknown_path = os.path.join(acme_dir, token)
-        with open(wellknown_path, "w") as wellknown_file:
-            wellknown_file.write(keyauthorization)
+        pending.append((auth_url, domain, challenge, token, keyauthorization))
 
-        # check that the file is in place
-        try:
-            wellknown_url = "http://{0}{1}/.well-known/acme-challenge/{2}".format(domain, "" if check_port is None else ":{0}".format(check_port), token)
-            assert (disable_check or _do_request(wellknown_url)[0] == keyauthorization)
-        except (AssertionError, ValueError) as e:
-            raise ValueError("Wrote file to {0}, but couldn't download {1}: {2}".format(wellknown_path, wellknown_url, e))
+    published = [] # (fqdn, value) of DNS records to clean up, or paths of http files
+    try:
+        # publish every challenge first, then check, then answer
+        for auth_url, domain, challenge, token, keyauthorization in pending:
+            if challenge_type == "dns-01":
+                fqdn = "_acme-challenge." + (domain[2:] if domain.startswith("*.") else domain)
+                value = _b64(hashlib.sha256(keyauthorization.encode('utf8')).digest())
+                log.info("Publishing TXT record for {0}...".format(fqdn))
+                dns_provider.add(fqdn, value)
+                published.append(("dns", fqdn, value))
+            else:
+                wellknown_path = os.path.join(acme_dir, token)
+                with open(wellknown_path, "w") as wellknown_file:
+                    wellknown_file.write(keyauthorization)
+                published.append(("http", wellknown_path, None))
+                # check that the file is in place
+                try:
+                    wellknown_url = "http://{0}{1}/.well-known/acme-challenge/{2}".format(domain, "" if check_port is None else ":{0}".format(check_port), token)
+                    assert (disable_check or _do_request(wellknown_url)[0] == keyauthorization)
+                except (AssertionError, ValueError) as e:
+                    raise ValueError("Wrote file to {0}, but couldn't download {1}: {2}".format(wellknown_path, wellknown_url, e))
 
-        # say the challenge is done
-        _send_signed_request(challenge['url'], {}, "Error submitting challenges: {0}".format(domain))
-        authorization = _poll_until_not(auth_url, ["pending"], "Error checking challenge status for {0}".format(domain))
-        if authorization['status'] != "valid":
-            raise ValueError("Challenge did not pass for {0}: {1}".format(domain, authorization))
-        os.remove(wellknown_path)
-        log.info("{0} verified!".format(domain))
+        if challenge_type == "dns-01" and published:
+            for _, fqdn, value in published:
+                dns_provider.wait(fqdn, value, 120)
+            if dns_wait:
+                log.info("Waiting {0}s for DNS propagation...".format(dns_wait))
+                time.sleep(dns_wait)
+
+        for auth_url, domain, challenge, token, keyauthorization in pending:
+            # say the challenge is done
+            _send_signed_request(challenge['url'], {}, "Error submitting challenges: {0}".format(domain))
+            authorization = _poll_until_not(auth_url, ["pending"], "Error checking challenge status for {0}".format(domain))
+            if authorization['status'] != "valid":
+                raise ValueError("Challenge did not pass for {0}: {1}".format(domain, authorization))
+            log.info("{0} verified!".format(domain))
+    finally:
+        for kind, where, value in published:
+            try:
+                if kind == "dns":
+                    dns_provider.remove(where, value)
+                else:
+                    os.remove(where)
+            except Exception as e: # cleanup must not hide the real error
+                log.info("Warning: could not clean up challenge {0}: {1}".format(where, e))
 
     # finalize the order with the csr
     log.info("Signing certificate...")
@@ -175,24 +248,46 @@ def main(argv=None):
         description=textwrap.dedent("""\
             This script automates the process of getting a signed TLS certificate from Let's Encrypt using the ACME protocol.
             It will need to be run on your server and have access to your private account key, so PLEASE READ THROUGH IT!
-            It's only ~200 lines, so it won't take long.
 
             Example Usage: python acme_tiny.py --account-key ./account.key --csr ./domain.csr --acme-dir /usr/share/nginx/html/.well-known/acme-challenge/ > signed_chain.crt
             """)
     )
     parser.add_argument("--account-key", required=True, help="path to your Let's Encrypt account private key")
     parser.add_argument("--csr", required=True, help="path to your certificate signing request")
-    parser.add_argument("--acme-dir", required=True, help="path to the .well-known/acme-challenge/ directory")
+    parser.add_argument("--acme-dir", default=None, help="path to the .well-known/acme-challenge/ directory (http-01)")
     parser.add_argument("--quiet", action="store_const", const=logging.ERROR, help="suppress output except for errors")
     parser.add_argument("--disable-check", default=False, action="store_true", help="disable checking if the challenge file is hosted correctly before telling the CA")
     parser.add_argument("--directory-url", default=DEFAULT_DIRECTORY_URL, help="certificate authority directory url, default is Let's Encrypt")
     parser.add_argument("--ca", default=DEFAULT_CA, help="DEPRECATED! USE --directory-url INSTEAD!")
     parser.add_argument("--contact", metavar="CONTACT", default=None, nargs="*", help="Contact details (e.g. mailto:aaa@bbb.com) for your account-key")
     parser.add_argument("--check-port", metavar="PORT", default=None, help="what port to use when self-checking the challenge file, default is port 80")
+    parser.add_argument("--challenge", choices=["http-01", "dns-01"], default="http-01", help="challenge type; dns-01 uses DNS_PROVIDER and related environment variables")
+    parser.add_argument("--dns-wait", type=int, default=0, help="extra seconds to wait after publishing DNS records")
+    parser.add_argument("--eab-kid", default=None, help="External Account Binding key id (HMAC key in $EAB_HMAC_KEY)")
+    parser.add_argument("--profile", default=None, help="ACME profile to request, e.g. tlsserver")
+    parser.add_argument("--replaces", default=None, help="ARI CertID of the certificate this order replaces")
 
     args = parser.parse_args(argv)
     LOGGER.setLevel(args.quiet or LOGGER.level)
-    signed_crt = get_crt(args.account_key, args.csr, args.acme_dir, log=LOGGER, CA=args.ca, disable_check=args.disable_check, directory_url=args.directory_url, contact=args.contact, check_port=args.check_port)
+    if args.challenge == "http-01" and not args.acme_dir:
+        parser.error("--acme-dir is required for http-01")
+    dns_provider = None
+    if args.challenge == "dns-01":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import acme_esxi_dns
+        try:
+            dns_provider = acme_esxi_dns.provider_from_env()
+        except acme_esxi_dns.DnsError as e:
+            parser.error(str(e))
+    eab_hmac_key = os.environ.get("EAB_HMAC_KEY") or None
+    if args.eab_kid and not eab_hmac_key:
+        parser.error("--eab-kid needs the HMAC key in $EAB_HMAC_KEY")
+    try:
+        signed_crt = get_crt(args.account_key, args.csr, args.acme_dir, log=LOGGER, CA=args.ca, disable_check=args.disable_check, directory_url=args.directory_url, contact=args.contact, check_port=args.check_port,
+                             challenge_type=args.challenge, dns_provider=dns_provider, dns_wait=args.dns_wait, eab_kid=args.eab_kid, eab_hmac_key=eab_hmac_key, profile=args.profile, replaces=args.replaces)
+    except Exception as e: # one readable line for syslog rather than a traceback
+        LOGGER.error("Error: {0}".format(e))
+        sys.exit(1)
     sys.stdout.write(signed_crt)
 
 if __name__ == "__main__": # pragma: no cover

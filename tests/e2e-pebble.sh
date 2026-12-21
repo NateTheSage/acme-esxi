@@ -4,18 +4,20 @@
 # End-to-end test for renew.sh against Pebble (Let's Encrypt's ACME test server)
 # on a mocked ESXi host.
 #
-# Real: the ACME exchange, HTTP-01 validation, ACME Renewal Information (ARI),
-# and a TLS server on 127.0.0.1:443 serving rui.crt (so the "is ESXi serving
-# the new certificate?" check and rollback are exercised for real).
+# Real: the ACME exchange, HTTP-01 and DNS-01 validation, ACME Renewal
+# Information (ARI), profiles, External Account Binding (a second Pebble that
+# requires it), a BIND server taking RFC 2136 updates (also behind the hook and
+# acme-dns scenarios), and a TLS server on 127.0.0.1:443 serving rui.crt (so the
+# "is ESXi serving the new certificate?" check and rollback are exercised for real).
 # Mocked: esx.conf, /etc/vmware/ssl, rhttpproxy (port-80 forwarder to :8120,
 # plus an ssl_reset that reloads the :443 server), esxcli, crond, logger,
 # /sbin/generate-certificates and /etc/init.d. renew.sh runs under BusyBox ash,
 # like ESXi's /bin/sh, installed at /opt/acme-esxi as the VIB does.
 #
 # Requirements: Linux, root, unshare, busybox, openssl, python3, curl,
-#               pebble and pebble-challtestsrv on PATH, or in $PEBBLE_BIN:
-#   go install github.com/letsencrypt/pebble/v2/cmd/pebble@latest \
-#              github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@latest
+#               BIND (named, nsupdate, dig, tsig-keygen; Debian: bind9 bind9-dnsutils),
+#               pebble on PATH, or in $PEBBLE_BIN:
+#   go install github.com/letsencrypt/pebble/v2/cmd/pebble@latest
 #
 # Usage: sudo tests/e2e-pebble.sh
 #
@@ -28,7 +30,7 @@ REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 
 if [ "${ACME_ESXI_IN_NS:-}" != 1 ]; then
   [ "$(id -u)" = 0 ] || { echo "must run as root (uses a private mount namespace)"; exit 2; }
-  for t in unshare busybox openssl python3 curl; do
+  for t in unshare busybox openssl python3 curl named nsupdate dig tsig-keygen; do
     command -v "$t" > /dev/null || { echo "missing required tool: $t"; exit 2; }
   done
   export ACME_ESXI_IN_NS=1
@@ -36,12 +38,13 @@ if [ "${ACME_ESXI_IN_NS:-}" != 1 ]; then
 fi
 
 BIN=${PEBBLE_BIN:-$(dirname "$(command -v pebble 2>/dev/null || echo /nonexistent/pebble)")}
-[ -x "$BIN/pebble" ] && [ -x "$BIN/pebble-challtestsrv" ] || { echo "pebble/pebble-challtestsrv not found (set PEBBLE_BIN)"; exit 2; }
+[ -x "$BIN/pebble" ] || { echo "pebble not found (set PEBBLE_BIN)"; exit 2; }
 
 W=$(mktemp -d)
 PIDS=""
 cleanup() {
   [ -f "$W/s_server.pid" ] && kill "$(cat "$W/s_server.pid")" 2>/dev/null
+  [ -f "$W/bind/named.pid" ] && kill "$(cat "$W/bind/named.pid")" 2>/dev/null
   for p in $PIDS; do kill "$p" 2>/dev/null; done
   wait 2>/dev/null
   rm -rf "$W"
@@ -55,7 +58,7 @@ fail() { echo "  FAIL: $*"; FAILURES=$((FAILURES + 1)); }
 check() { local desc=$1; shift; if "$@"; then pass "$desc"; else fail "$desc"; fi; }
 
 # --- private mounts ------------------------------------------------------------
-mkdir -p "$W"/{etc_vmware/ssl,etc_vmware/rhttpproxy,cron,initd,run,stubs,pebble,etc_acme,datastore}
+mkdir -p "$W"/{etc_vmware/ssl,etc_vmware/rhttpproxy,cron,initd,run,stubs,pebble,etc_acme,datastore,bind}
 for d in usr_sbin opt; do mkdir -p "$W/$d.upper" "$W/$d.work"; done
 mount --make-rprivate /
 mkdir -p /etc/vmware /var/spool/cron/crontabs /etc/acme-esxi
@@ -128,18 +131,53 @@ openssl req -new -newkey rsa:2048 -nodes -keyout "$P/tls.key" -out "$P/tls.csr" 
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' > "$P/tls.ext"
 openssl x509 -req -in "$P/tls.csr" -CA "$P/tlsroot.crt" -CAkey "$P/tlsroot.key" -CAcreateserial \
   -out "$P/tls.crt" -days 2 -extfile "$P/tls.ext" > /dev/null 2>&1
-cat > "$P/pebble.json" << JS
-{"pebble":{"listenAddress":"127.0.0.1:14000","managementListenAddress":"127.0.0.1:15000",
+# BIND: authoritative for lab.example on 127.0.0.1:8053, updatable with a TSIG
+# key. Pebble resolves names and checks TXT records through it.
+B="$W/bind"
+tsig-keygen -a hmac-sha256 acme-key > "$B/key.conf"
+TSIG_SECRET=$(sed -n 's/.*secret "\(.*\)";/\1/p' "$B/key.conf")
+cat > "$B/named.conf" << EOF
+include "$B/key.conf";
+options { directory "$B"; listen-on port 8053 { 127.0.0.1; }; listen-on-v6 { none; };
+  pid-file "$B/named.pid"; recursion no; dnssec-validation no; };
+zone "lab.example" { type primary; file "$B/lab.example.zone"; allow-update { key acme-key; }; };
+EOF
+cat > "$B/lab.example.zone" << 'EOF'
+$TTL 60
+@ IN SOA ns.lab.example. admin.lab.example. 1 60 60 600 60
+@ IN NS ns.lab.example.
+ns IN A 127.0.0.1
+esxi IN A 127.0.0.1
+esxi-alias IN A 127.0.0.1
+EOF
+named -c "$B/named.conf" > "$B/named.log" 2>&1 || { echo "named did not start:"; cat "$B/named.log"; exit 2; }
+for _ in $(seq 50); do [ -n "$(dig @127.0.0.1 -p 8053 +short SOA lab.example 2> /dev/null)" ] && break; sleep 0.2; done
+nsup() { printf 'server 127.0.0.1 8053\nzone lab.example\n%s\nsend\n' "$1" | nsupdate -k "$B/key.conf"; }
+txt() { dig @127.0.0.1 -p 8053 +short TXT "$1"; }
+
+# Two CAs (no authorization reuse, so every order is validated afresh): the main one offers profiles; the second requires External Account Binding.
+EAB_KEY=zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W
+pebble_cfg() { # <directory port> <management port> <EAB required>
+  cat << JS
+{"pebble":{"listenAddress":"127.0.0.1:$1","managementListenAddress":"127.0.0.1:$2",
  "certificate":"$P/tls.crt","privateKey":"$P/tls.key","httpPort":8120,"tlsPort":5001,
- "ocspResponderURL":"","externalAccountBindingRequired":false}}
+ "ocspResponderURL":"","externalAccountBindingRequired":$3,
+ "externalAccountMACKeys":{"kid-1":"$EAB_KEY"},
+ "profiles":{"default":{"description":"90 days","validityPeriod":7776000},
+             "shortlived":{"description":"6 days","validityPeriod":518400}}}}
 JS
-"$BIN/pebble-challtestsrv" -defaultIPv4 127.0.0.1 -defaultIPv6 "" -dnsserver 127.0.0.1:8053 -management 127.0.0.1:8055 \
-  -http01 "" -https01 "" -tlsalpn01 "" -doh "" > "$P/challtestsrv.log" 2>&1 & PIDS="$PIDS $!"
-PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 "$BIN/pebble" -config "$P/pebble.json" -dnsserver 127.0.0.1:8053 \
-  > "$P/pebble.log" 2>&1 & PIDS="$PIDS $!"
-for _ in $(seq 100); do curl -sfk https://127.0.0.1:15000/roots/0 -o "$P/issuer_root.crt" && break; sleep 0.2; done
-[ -s "$P/issuer_root.crt" ] || { echo "pebble did not start:"; cat "$P/pebble.log"; exit 2; }
-cat "$P/tlsroot.crt" "$P/issuer_root.crt" > "$P/bundle.crt"
+}
+pebble_cfg 14000 15000 false > "$P/pebble.json"
+pebble_cfg 14002 15002 true > "$P/pebble-eab.json"
+for c in pebble pebble-eab; do
+  PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 PEBBLE_AUTHZREUSE=0 "$BIN/pebble" -config "$P/$c.json" -dnsserver 127.0.0.1:8053 \
+    > "$P/$c.log" 2>&1 & PIDS="$PIDS $!"
+done
+for m in 15000 15002; do
+  for _ in $(seq 100); do curl -sfk "https://127.0.0.1:$m/roots/0" -o "$P/root-$m.crt" && break; sleep 0.2; done
+  [ -s "$P/root-$m.crt" ] || { echo "pebble ($m) did not start:"; cat "$P"/pebble*.log; exit 2; }
+done
+cat "$P/tlsroot.crt" "$P/root-15000.crt" "$P/root-15002.crt" > "$P/bundle.crt"
 
 # Make Pebble's ARI say "renew now" for the given certificate.
 ari_renew_now() {
@@ -155,7 +193,7 @@ PY
 
 # --- install acme-esxi as the VIB would ------------------------------------------
 mkdir -p /opt/acme-esxi
-cp "$REPO"/{renew.sh,acme_tiny.py,acme_esxi_helper.py,ca-certificates.crt} /opt/acme-esxi/
+cp "$REPO"/{renew.sh,acme_tiny.py,acme_esxi_helper.py,acme_esxi_dns.py,ca-certificates.crt} /opt/acme-esxi/
 cp "$REPO/acme-esxi" /etc/init.d/acme-esxi
 chmod +x /etc/init.d/acme-esxi
 # An existing install from an older version: weekly cron job and account key in /opt.
@@ -219,10 +257,12 @@ show_output_on_failure "$before"
 
 before=$FAILURES
 ari_renew_now "$RUI"
+reps=$(grep -c "is a replacement of" "$P/pebble.log")
 run "CA moves the ARI window to now: renews"
 check "exit 0" [ "$RC" = 0 ]
 check "logged ARI reason" logged "Renewing: inside the CA's suggested renewal window"
 check "rui.crt replaced, served" eval 'replaced && served_matches'
+check "order told the CA which certificate it replaces" [ "$(grep -c "is a replacement of" "$P/pebble.log")" -gt "$reps" ]
 check "previous backup is the earlier cert" cmp -s "$W/cert1.crt" /etc/acme-esxi/backup/previous.crt
 check "original backup untouched" cmp -s "$W/initial.crt" /etc/acme-esxi/backup/original.crt
 show_output_on_failure "$before"
@@ -251,6 +291,7 @@ check "exit 1" [ "$RC" = 1 ]
 check "rolled back to the cert that was serving" eval 'unchanged && key_matches && served_matches'
 check "logged rollback" logged "rolling back"
 check "no self-signed fallback (cert is fine)" not_called generate-certificates
+check "CA refused 'replaces' for an already-replaced cert; retried without" logged "CA refused 'replaces'"
 show_output_on_failure "$before"
 
 before=$FAILURES
@@ -305,6 +346,208 @@ before=$FAILURES
 cfg 'DIRECTORY_URL="https://localhost:14999/dir"'
 run "selftest with the CA unreachable fails" selftest
 check "exit 1 with FAIL line" eval '[ "$RC" = 1 ] && logged "^FAIL  ACME directory"'
+show_output_on_failure "$before"
+
+# --- Phase 2: DNS-01, key options, SANs, profiles, EAB, dry run, config parsing ---
+CH=_acme-challenge.esxi.lab.example
+RFC2136="CHALLENGE=dns-01
+DNS_PROVIDER=rfc2136
+RFC2136_SERVER=127.0.0.1
+RFC2136_PORT=8053
+RFC2136_TSIG_NAME=acme-key
+RFC2136_TSIG_SECRET=$TSIG_SECRET"
+key_bits() { openssl pkey -in "$RUIKEY" -noout -text 2> /dev/null | head -n 1 | grep -q "($1 bit"; }
+validity_days() {
+  echo $(( ($(date -d "$(openssl x509 -noout -enddate -in "$RUI" | cut -d= -f2)" +%s) - \
+    $(date -d "$(openssl x509 -noout -startdate -in "$RUI" | cut -d= -f2)" +%s)) / 86400 ))
+}
+
+before=$FAILURES
+cfg "$RFC2136"
+sed -i '/acme-challenge/d' /etc/vmware/rhttpproxy/endpoints.conf
+run "dns-01 via RFC 2136 (BIND, TSIG): renews" force-renew
+check "exit 0" [ "$RC" = 0 ]
+check "rui.crt replaced, chains, served" eval 'replaced && chain_ok && served_matches'
+check "no HTTP-01 endpoint needed" eval '! grep -q acme-challenge /etc/vmware/rhttpproxy/endpoints.conf && not_called "rhttpproxy restart"'
+check "TXT record removed afterwards" [ -z "$(txt "$CH")" ]
+show_output_on_failure "$before"
+
+before=$FAILURES
+run "selftest with dns-01 / rfc2136" selftest
+check "exit 0, no FAIL" eval '[ "$RC" = 0 ] && ! logged "^FAIL"'
+check "finds the zone through BIND" logged "^PASS .*answers for zone lab.example"
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg "$RFC2136
+RFC2136_TSIG_SECRET=c2VjcmV0LXRoYXQtYmluZC1kb2VzLW5vdC1rbm93Cg=="
+run "rfc2136 with the wrong TSIG secret: fails, keeps cert" force-renew
+check "exit 1, rui.crt unchanged" eval '[ "$RC" = 1 ] && unchanged'
+check "error names BADSIG" logged "BADSIG"
+check "no self-signed fallback" not_called generate-certificates
+run "selftest with the wrong TSIG secret fails" selftest
+check "exit 1 with FAIL line" eval '[ "$RC" = 1 ] && logged "^FAIL .*BADSIG"'
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg "$RFC2136
+EXTRA_SANS=\"esxi-alias.lab.example\""
+run "EXTRA_SANS added: renews for both names"
+check "exit 0" [ "$RC" = 0 ]
+check "logged why" logged "missing a name from EXTRA_SANS"
+check "certificate has both names" eval 'openssl x509 -noout -text -in "$RUI" | grep -q "DNS:esxi.lab.example, DNS:esxi-alias.lab.example"'
+run "status lists the names" status
+check "Names line" logged "Names:.*esxi.lab.example esxi-alias.lab.example"
+show_output_on_failure "$before"
+
+before=$FAILURES
+cat > /etc/acme-esxi/dns-hook.sh << EOF
+#!/bin/sh
+# Snapshot every process's command line, to prove no secret is ever on one.
+for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < "\$f" 2> /dev/null; echo; done >> $W/argv.log
+echo "\$*" >> $W/hook.log
+case "\$1" in
+  add) printf 'server 127.0.0.1 8053\nzone lab.example\nupdate add %s. 60 TXT "%s"\nsend\n' "\${2%.}" "\$3" ;;
+  del) printf 'server 127.0.0.1 8053\nzone lab.example\nupdate delete %s. TXT "%s"\nsend\n' "\${2%.}" "\$3" ;;
+esac | nsupdate -k $B/key.conf
+EOF
+chmod 700 /etc/acme-esxi/dns-hook.sh
+printf '%s\n%s\n' "$TSIG_SECRET" "$EAB_KEY" > "$W/secrets"
+HOOK="CHALLENGE=dns-01
+DNS_PROVIDER=hook
+DNS_HOOK=/etc/acme-esxi/dns-hook.sh
+RFC2136_TSIG_SECRET=$TSIG_SECRET
+DIRECTORY_URL=https://localhost:14002/dir"
+cfg "$HOOK"
+run "CA requires External Account Binding, none configured: fails" force-renew
+check "exit 1, rui.crt unchanged" eval '[ "$RC" = 1 ] && unchanged'
+check "says EAB is required" logged "requires External Account Binding"
+cfg "$HOOK
+EAB_KID=kid-1"
+run "selftest: EAB_KID without EAB_HMAC_KEY" selftest
+check "exit 1 with FAIL line" eval '[ "$RC" = 1 ] && logged "^FAIL .*EAB"'
+: > "$W/argv.log"; : > "$W/hook.log"
+cfg "$HOOK
+EAB_KID=kid-1
+EAB_HMAC_KEY=$EAB_KEY"
+run "EAB configured, dns-01 via a hook script: renews" force-renew
+check "exit 0" [ "$RC" = 0 ]
+check "rui.crt replaced, chains, served" eval 'replaced && chain_ok && served_matches'
+check "hook added and removed the record" eval 'grep -q "^add $CH" "$W/hook.log" && grep -q "^del $CH" "$W/hook.log" && [ -z "$(txt "$CH")" ]'
+check "while it ran, no command line held a secret" eval '[ -s "$W/argv.log" ] && grep -q acme_tiny.py "$W/argv.log" && ! grep -qF -f "$W/secrets" "$W/argv.log"'
+show_output_on_failure "$before"
+
+before=$FAILURES
+cat > "$W/acmedns.py" << 'PY'
+import http.server, json, subprocess, sys
+keyconf, log = sys.argv[1], sys.argv[2]
+values = []
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, code, body=b""):
+        self.send_response(code); self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        self.reply(200 if self.path == "/health" else 404)
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if (self.path != "/update" or self.headers.get("X-Api-User") != "acme-user"
+                or self.headers.get("X-Api-Key") != "acme-pass" or body.get("subdomain") != "d420c923"):
+            return self.reply(401, b'{"error": "forbidden"}')
+        values.append(body["txt"]); del values[:-2]  # acme-dns keeps the two latest
+        cmds = "server 127.0.0.1 8053\nzone lab.example\nupdate delete d420c923.auth.lab.example. TXT\n"
+        cmds += "".join('update add d420c923.auth.lab.example. 60 TXT "%s"\n' % v for v in values) + "send\n"
+        subprocess.run(["nsupdate", "-k", keyconf], input=cmds.encode(), check=True)
+        open(log, "a").write("update %s\n" % body["txt"])
+        self.reply(200, json.dumps({"txt": body["txt"]}).encode())
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 8099), H).serve_forever()
+PY
+python3 "$W/acmedns.py" "$B/key.conf" "$W/acmedns.log" & PIDS="$PIDS $!"
+nsup "update add $CH. 60 CNAME d420c923.auth.lab.example."
+ACMEDNS="CHALLENGE=dns-01
+DNS_PROVIDER=acme-dns
+ACMEDNS_URL=http://127.0.0.1:8099
+ACMEDNS_USERNAME=acme-user
+ACMEDNS_SUBDOMAIN=d420c923"
+cfg "$ACMEDNS
+ACMEDNS_PASSWORD=acme-pass"
+sleep 0.5
+run "selftest with acme-dns" selftest
+check "exit 0, server reachable" eval '[ "$RC" = 0 ] && logged "^PASS .*acme-dns server http://127.0.0.1:8099 is reachable"'
+run "dns-01 via acme-dns (CNAME delegation): renews" force-renew
+check "exit 0, replaced, served" eval '[ "$RC" = 0 ] && replaced && served_matches'
+check "acme-dns got one update" [ "$(grep -c '^update ' "$W/acmedns.log" 2> /dev/null)" = 1 ]
+cfg "$ACMEDNS
+ACMEDNS_PASSWORD=wrong"
+run "acme-dns with the wrong password: fails, keeps cert" force-renew
+check "exit 1, unchanged" eval '[ "$RC" = 1 ] && unchanged'
+check "error shows the 401" logged "acme-dns update failed: 401"
+nsup "update delete $CH. CNAME"
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg "KEY_TYPE=rsa-3072"
+run "KEY_TYPE=rsa-3072" force-renew
+check "exit 0, 3072-bit key, served" eval '[ "$RC" = 0 ] && key_bits 3072 && key_matches && served_matches'
+cfg "KEY_TYPE=ec-p256"
+run "KEY_TYPE=ec-p256" force-renew
+check "exit 0, P-256 key, served" eval '[ "$RC" = 0 ] && openssl pkey -in "$RUIKEY" -noout -text | grep -q prime256v1 && key_matches && served_matches'
+check "warns that VMware documents only RSA" logged "VMware documents only RSA"
+cfg "KEY_TYPE=dsa"
+run "unknown KEY_TYPE" force-renew
+check "exit 1, unchanged" eval '[ "$RC" = 1 ] && unchanged && logged "Unknown KEY_TYPE"'
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg "REUSE_KEY=true"
+run "REUSE_KEY=true, first run: creates the kept key" force-renew
+check "exit 0, rui.key is the kept key" eval '[ "$RC" = 0 ] && cmp -s /etc/acme-esxi/domain.key "$RUIKEY"'
+check "kept key is mode 600" [ "$(stat -c %a /etc/acme-esxi/domain.key)" = 600 ]
+cp "$RUIKEY" "$W/kept.key"
+run "REUSE_KEY=true, next run: same key, new certificate" force-renew
+check "exit 0, replaced, same key" eval '[ "$RC" = 0 ] && replaced && cmp -s "$W/kept.key" "$RUIKEY" && logged "Reusing the private key"'
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg "ACME_PROFILE=shortlived"
+run "ACME_PROFILE=shortlived" force-renew
+check "exit 0, certificate valid for at most 7 days" eval '[ "$RC" = 0 ] && [ "$(validity_days)" -le 7 ]'
+cfg "ACME_PROFILE=nope"
+run "ACME_PROFILE the CA does not offer" force-renew
+check "exit 1, unchanged" eval '[ "$RC" = 1 ] && unchanged'
+check "lists the offered profiles" logged "does not offer profile 'nope'. Offered: default, shortlived"
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg
+cp /etc/acme-esxi/backup/previous.crt "$W/prev-before-dry.crt"
+run "dry-run: issues, installs nothing" dry-run
+check "exit 0" [ "$RC" = 0 ]
+check "rui.crt and backups unchanged" eval 'unchanged && cmp -s "$W/prev-before-dry.crt" /etc/acme-esxi/backup/previous.crt'
+check "logged success" logged "Dry run succeeded"
+cfg "DRY_RUN_DIRECTORY_URL=https://localhost:14002/dir
+EAB_KID=kid-1
+EAB_HMAC_KEY=$EAB_KEY"
+run "dry-run against another CA" dry-run
+check "exit 0, unchanged, used that CA" eval '[ "$RC" = 0 ] && unchanged && logged "Dry run against https://localhost:14002/dir"'
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg "ACME_PROFILE=\$(touch $W/pwned)
+CONTACT_EMAIL=\`touch $W/pwned\`
+export KEY_TYPE=rsa-2048   # trailing comment
+EXTRA_SANS=\"esxi-alias.lab.example\"   # quoted, then a comment
+UNKNOWN_THING=1
+PATH=/nonexistent"
+run "config is data: nothing in it runs" status
+check "exit 0, nothing executed" eval '[ "$RC" = 0 ] && [ ! -e "$W/pwned" ]'
+check "the value is kept literally" grep -qF "profile \$(touch" "$W/out.log"
+check "quoted value ends at its closing quote" logged "Names:.*esxi.lab.example esxi-alias.lab.example (key"
+check "unknown setting warned about" logged "unknown setting UNKNOWN_THING ignored"
+check "PATH is not a setting" logged "unknown setting PATH ignored"
+chmod 666 /etc/acme-esxi/renew.cfg
+run "world-writable config: refused" status
+check "exit 1 with reason" eval '[ "$RC" = 1 ] && logged "group- or world-writable"'
+chmod 600 /etc/acme-esxi/renew.cfg
 show_output_on_failure "$before"
 
 before=$FAILURES

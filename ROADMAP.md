@@ -48,7 +48,7 @@ Done on branch `claude/roadmap-1.0`. Every item below is checked by `tests/e2e-p
 
 ## Phase 1 — Make the core correct
 
-1.1 **Support matrix.** Officially target **ESXi 7.0 (any update) and 8.0 U3**, tested on 7.0 U3 and 8.0 U3, (including the free 8.0 U3e edition) and drop 6.5/6.7, which have been end-of-life since 2022.
+1.1 **Support matrix.** Officially target **ESXi 7.0 and 8.0, any update** (including the free 8.0 U3e edition), tested on 7.0 U3 and 8.0 U3, and drop 6.5/6.7, which have been end-of-life since 2022.
 Test the Python baseline each version ships **[verify]**.
 
 1.2 **Persistent state.** Store the config, account key and state somewhere that survives reboots and upgrades.
@@ -74,7 +74,7 @@ Done on branch `phase-1`. Covered by `tests/e2e-pebble.sh` (56 checks against Pe
 
 | # | Status |
 |---|--------|
-| 1.1 | ✅ Documented: 7.0 (any update; tested on U3) / 8.0 U3, 6.x dropped. The helpers need Python 3.5+ (checked with `vermin` in CI). **[verify]** on real hosts. |
+| 1.1 | ✅ Documented: 7.0 and 8.0, any update (tested on 7.0 U3 and 8.0 U3), 6.x dropped. The helpers need Python 3.5+ (checked with `vermin` in CI). **[verify]** on real hosts. |
 | 1.2 | ◐ Config is also found at `<datastore>/acme-esxi/renew.cfg`, and state (account key, backups, last result) lives next to the config. `status` and `selftest` warn when state is not on a datastore. Whether `/etc/acme-esxi` itself persists is still **[verify]**. |
 | 1.3 | ✅ `renew.sh renew\|force-renew\|status\|revert\|selftest\|uninstall`, `set -eu`, cleanup `trap`, and a lock in `/var/run` (exit 75 when held, stale locks recovered). |
 | 1.4 | ✅ New certs must match the key and host name, chain to `SSL_CERT_FILE` and be unexpired. Backups go to `backup/original.*` (pre-acme-esxi) and `backup/previous.*`. Port 443 is checked and the install rolled back if the new cert isn't served. |
@@ -239,5 +239,5 @@ Both are end-of-life, but some homelabs still run them. No separate backport loo
 ## Open decisions
 
 1. ~~**ACME client:**~~ **Decided:** extend the vendored `acme_tiny.py` (done in Phase 2).
-2. ~~**Support floor:**~~ **Decided:** all of 7.0 is supported, tested on 7.0 U3 (earlier updates ship the same tooling). 6.5/6.7: best effort after 1.0 (see "Later"); 6.0 and earlier: out of scope.
+2. ~~**Support floor:**~~ **Decided:** all updates of 7.0 and 8.0 are supported, tested on 7.0 U3 and 8.0 U3 (earlier updates ship the same tooling). 6.5/6.7: best effort after 1.0 (see "Later"); 6.0 and earlier: out of scope.
 3. ~~**Built-in DNS providers:**~~ **Decided:** hook, acme-dns and RFC 2136 (done in Phase 2). Provider-specific APIs (Cloudflare etc.) stay out of scope; the hook covers them.

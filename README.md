@@ -150,7 +150,7 @@ Logs go to syslog (`daemon` facility, tag `acme-esxi`).
 
 ## Supported versions
 
-The 1.0 target is **ESXi 7.0 (any update) and 8.0 U3** (including the free 8.0 U3e edition). Releases are tested on 7.0 U3 and 8.0 U3; earlier 7.0 updates ship the same BusyBox, OpenSSL and Python tooling, so they are expected to work, and reports either way are welcome. ESXi 6.x is end-of-life and not supported for 1.0; best-effort support for 6.5 and 6.7 is planned for later (see the roadmap). Releases before this rework were reported working on 6.5, 6.7 and 7.0; the reworked scripts have not been tested on real hardware yet.
+The 1.0 target is **ESXi 7.0 and 8.0, any update** (including the free 8.0 U3e edition). Releases are tested on 7.0 U3 and 8.0 U3; earlier updates of each ship the same BusyBox, OpenSSL and Python tooling, so they are expected to work, and reports either way are welcome. ESXi 6.x is end-of-life and not supported for 1.0; best-effort support for 6.5 and 6.7 is planned for later (see the roadmap). Releases before this rework were reported working on 6.5, 6.7 and 7.0; the reworked scripts have not been tested on real hardware yet.
 
 Requirements on the host are what ESXi ships: BusyBox `sh`, `openssl` and Python 3.5 or later.
 

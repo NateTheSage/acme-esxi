@@ -68,6 +68,30 @@ Back up the existing `rui.crt` and `rui.key` first, and **roll back automaticall
 Replace the fixed `RENEW_DAYS=30` with **ARI (ACME Renewal Information)**, falling back to "renew at ⅓ of lifetime remaining".
 Run the check daily instead of weekly, with a random delay so hosts don't all hit the CA at once.
 
+### Phase 1 status
+
+Done on branch `phase-1`. Covered by `tests/e2e-pebble.sh` (56 checks against Pebble, run under BusyBox ash) and `tests/test_helper.py` (13 unit tests). Three deliberately broken variants were each caught: the old run-every-init-script reload loop, a missing rollback, and ignoring ARI.
+
+| # | Status |
+|---|--------|
+| 1.1 | ✅ Documented: 7.0 U3 / 8.0 U3, 6.x dropped. The helper needs Python 3.3+ (checked with `vermin` in CI). **[verify]** on real hosts. |
+| 1.2 | ◐ Config is also found at `<datastore>/acme-esxi/renew.cfg`, and state (account key, backups, last result) lives next to the config. `status` and `selftest` warn when state is not on a datastore. Whether `/etc/acme-esxi` itself persists is still **[verify]**. |
+| 1.3 | ✅ `renew.sh renew\|force-renew\|status\|revert\|selftest\|uninstall`, `set -eu`, cleanup `trap`, and a lock in `/var/run` (exit 75 when held, stale locks recovered). |
+| 1.4 | ✅ New certs must match the key and host name, chain to `SSL_CERT_FILE` and be unexpired. Backups go to `backup/original.*` (pre-acme-esxi) and `backup/previous.*`. Port 443 is checked and the install rolled back if the new cert isn't served. |
+| 1.5 | ✅ Only init scripts that mention `ssl_reset` are called; if none do, `hostd` and `rhttpproxy` are restarted. **[verify]** which ESXi scripts qualify. |
+| 1.6 | ✅ `uninstall` (run by VIB removal) removes the cron job and proxy route and restores the original cert. **Deviation:** the account key and backups are *kept*, because ESXi may run `remove` during a VIB upgrade **[verify]**. |
+| 1.7 | ✅ ARI (RFC 9773) via `acme_esxi_helper.py`, falling back to ⅓ of lifetime; `RENEW_DAYS` still overrides. Runs daily at a random time per host; old weekly entries are migrated. |
+| also | Challenge files are served from a temporary web root, so keys are no longer exposed by the challenge server (part of 3.1). `REGENERATE_CERT` now only replaces an expired or wrong-host certificate, never a valid one. The account key moves out of the ramdisk. |
+
+### Real-host checklist (needs an ESXi 7.0 U3 and 8.0 U3 host)
+
+1. Does `/etc/acme-esxi/` survive a reboot? (If not, document datastore config as required.)
+2. Which `/etc/init.d` scripts contain `ssl_reset`, and does calling them make port 443 serve the new cert without a `hostd` restart?
+3. Are `openssl s_client`, `pidof`, `crond` and `logger` available as used, and does BusyBox `kill -HUP` stop `crond`?
+4. Does the VIB `remove` hook run on upgrade as well as removal?
+5. Does `rhttpproxy` forward `/.well-known/acme-challenge` to `localhost:8120` (so the challenge server can bind to 127.0.0.1 in Phase 3)?
+6. With `execInstalledOnly` on (8.x default), does `/bin/sh /opt/acme-esxi/renew.sh` still run, both from cron and at boot?
+
 ---
 
 ## Phase 2 — Features and options

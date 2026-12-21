@@ -1,3 +1,4 @@
 artifacts/
 build/acme-esxi.vib
 build/acme-esxi-offline-bundle.zip
+__pycache__/

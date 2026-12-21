@@ -1,0 +1,182 @@
+#!/usr/bin/env python
+#
+# Helper for renew.sh. Released under the GNU GPLv3 License.
+#
+# Uses only the Python standard library and the openssl binary, and stays
+# compatible with Python 3.5+, so it runs on the Python that ships with ESXi.
+#
+#   decide    --cert FILE --directory-url URL [--renew-days N]
+#             Print "renew<TAB>reason" or "wait<TAB>reason".
+#   directory --directory-url URL
+#             Check that the ACME directory is reachable and valid.
+"""Renewal decisions (ACME Renewal Information, RFC 9773) for acme-esxi."""
+
+import argparse
+import base64
+import binascii
+import calendar
+import json
+import random
+import re
+import subprocess
+import sys
+import time
+from urllib.request import Request, urlopen
+
+USER_AGENT = "acme-esxi"
+HTTP_TIMEOUT = 30
+
+
+def _openssl_x509(cert, *args):
+    cmd = ["openssl", "x509", "-noout", "-in", cert] + list(args)
+    return subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode("utf8")
+
+
+def parse_openssl_time(value):
+    """Parse openssl's 'Mar  1 04:12:19 2027 GMT' format to a Unix timestamp."""
+    return calendar.timegm(time.strptime(value.strip(), "%b %d %H:%M:%S %Y GMT"))
+
+
+_RFC3339 = re.compile(
+    r"^(\d{4})-(\d\d)-(\d\d)[Tt ](\d\d):(\d\d):(\d\d)(\.\d+)?([Zz]|[+-]\d\d:\d\d)$")
+
+
+def parse_rfc3339(value):
+    """Parse an RFC 3339 timestamp (as used by ARI) to a Unix timestamp."""
+    m = _RFC3339.match(value.strip())
+    if not m:
+        raise ValueError("not an RFC 3339 timestamp: {0!r}".format(value))
+    year, month, day, hour, minute, second = (int(x) for x in m.group(1, 2, 3, 4, 5, 6))
+    ts = calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+    if m.group(7):
+        ts += float(m.group(7))
+    tz = m.group(8)
+    if tz not in ("Z", "z"):
+        offset = int(tz[1:3]) * 3600 + int(tz[4:6]) * 60
+        ts -= offset if tz[0] == "+" else -offset
+    return ts
+
+
+def format_ts(ts):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+
+def cert_info(cert):
+    """Return validity, serial and authority key identifier of a PEM cert."""
+    fields = {}
+    for line in _openssl_x509(cert, "-startdate", "-enddate", "-serial").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key.strip()] = value.strip()
+    text = _openssl_x509(cert, "-text")
+    # OpenSSL 1.x prints "keyid:AB:CD:..", 3.x prints "AB:CD:..".
+    m = re.search(r"Authority Key Identifier:\s*(?:keyid:)?([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2})+)", text)
+    return {
+        "not_before": parse_openssl_time(fields["notBefore"]),
+        "not_after": parse_openssl_time(fields["notAfter"]),
+        "serial": fields["serial"],
+        "aki": m.group(1).replace(":", "") if m else None,
+    }
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def ari_cert_id(aki_hex, serial_hex):
+    """Build the RFC 9773 CertID: base64url(AKI keyIdentifier).base64url(serial DER value)."""
+    if len(serial_hex) % 2:
+        serial_hex = "0" + serial_hex
+    serial = binascii.unhexlify(serial_hex).lstrip(b"\x00") or b"\x00"
+    if serial[0] & 0x80:
+        serial = b"\x00" + serial  # DER INTEGER sign byte
+    return _b64url(binascii.unhexlify(aki_hex)) + "." + _b64url(serial)
+
+
+def fetch_json(url):
+    req = Request(url, headers={"User-Agent": USER_AGENT})
+    resp = urlopen(req, timeout=HTTP_TIMEOUT)
+    return json.loads(resp.read().decode("utf8"))
+
+
+def ari_window(info, directory_url, fetch=fetch_json):
+    """Return (start, end) from the CA's renewalInfo, or raise if unavailable."""
+    if not info["aki"]:
+        raise ValueError("certificate has no authority key identifier")
+    directory = fetch(directory_url)
+    base = directory.get("renewalInfo")
+    if not base:
+        raise ValueError("CA does not offer renewalInfo")
+    url = base.rstrip("/") + "/" + ari_cert_id(info["aki"], info["serial"])
+    window = fetch(url)["suggestedWindow"]
+    start, end = parse_rfc3339(window["start"]), parse_rfc3339(window["end"])
+    if end < start:
+        raise ValueError("invalid suggestedWindow (end before start)")
+    return start, end
+
+
+def decide(cert, directory_url, renew_days=None, now=None, fetch=fetch_json, rng=random):
+    """Return ("renew"|"wait", reason)."""
+    info = cert_info(cert)
+    now = time.time() if now is None else now
+
+    if now >= info["not_after"]:
+        return "renew", "certificate expired on {0}".format(format_ts(info["not_after"]))
+
+    if renew_days is not None:
+        if info["not_after"] - now < renew_days * 86400:
+            return "renew", "expires {0}, within RENEW_DAYS={1}".format(format_ts(info["not_after"]), renew_days)
+        return "wait", "expires {0}, more than RENEW_DAYS={1} days away".format(format_ts(info["not_after"]), renew_days)
+
+    try:
+        start, end = ari_window(info, directory_url, fetch)
+    except Exception as e:  # any ARI problem falls back to the lifetime rule
+        ari_note = "ARI unavailable ({0}); ".format(e)
+    else:
+        # RFC 9773 section 4.2: pick a uniformly random time inside the window.
+        chosen = start + rng.random() * (end - start)
+        if now >= chosen:
+            return "renew", "inside the CA's suggested renewal window {0} - {1} (ARI)".format(format_ts(start), format_ts(end))
+        return "wait", "CA suggests renewing between {0} and {1} (ARI)".format(format_ts(start), format_ts(end))
+
+    due = info["not_after"] - (info["not_after"] - info["not_before"]) / 3.0
+    if now >= due:
+        return "renew", ari_note + "less than a third of the certificate's lifetime left"
+    return "wait", ari_note + "renewal due from {0} (one third of lifetime left)".format(format_ts(due))
+
+
+def check_directory(directory_url, fetch=fetch_json):
+    directory = fetch(directory_url)
+    if "newOrder" not in directory:
+        raise ValueError("response is not an ACME directory")
+    return "ok"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command")
+    p_decide = sub.add_parser("decide")
+    p_decide.add_argument("--cert", required=True)
+    p_decide.add_argument("--directory-url", required=True)
+    p_decide.add_argument("--renew-days", type=int, default=None)
+    p_dir = sub.add_parser("directory")
+    p_dir.add_argument("--directory-url", required=True)
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "decide":
+            action, reason = decide(args.cert, args.directory_url, args.renew_days)
+            print("{0}\t{1}".format(action, reason))
+        elif args.command == "directory":
+            print(check_directory(args.directory_url))
+        else:
+            parser.print_help()
+            return 2
+    except Exception as e:
+        sys.stderr.write("acme_esxi_helper: {0}\n".format(e))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

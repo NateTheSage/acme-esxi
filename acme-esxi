@@ -19,14 +19,13 @@ for action in "$@"; do
 
    case "$action" in
       start)
-         /opt/acme-esxi/renew.sh
+         /bin/sh /opt/acme-esxi/renew.sh renew || true
          ;;
 
       remove)
-         sed -i '/\/opt\/acme-esxi/d' /var/spool/cron/crontabs/root
-         sed -i '/acme-challenge/d' /etc/vmware/rhttpproxy/endpoints.conf
-         /sbin/generate-certificates
-         for s in /etc/init.d/*; do if $s | grep ssl_reset > /dev/null; then $s ssl_reset; fi; done
+         # Removes the cron job and proxy route and restores the certificate
+         # that was in place before acme-esxi. Account key and backups are kept.
+         /bin/sh /opt/acme-esxi/renew.sh uninstall || true
          ;;
 
       stop)

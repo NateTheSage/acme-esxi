@@ -235,7 +235,7 @@ def git(*args):
 
 def default_version():
     try:
-        return git("describe", "--tags", "--abbrev=0", "--match", "[0-9]*.[0-9]*.[0-9]*")
+        return git("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*")[1:]
     except (subprocess.CalledProcessError, OSError):
         return "0.0.1"
 
@@ -275,10 +275,11 @@ def build(version, epoch, out_dir):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", default=None, help="X.Y.Z (default: latest git tag)")
+    parser.add_argument("--version", default=None, help="X.Y.Z (default: latest vX.Y.Z git tag)")
     parser.add_argument("--out", default=os.path.join(REPO, "artifacts"), help="output directory")
     args = parser.parse_args(argv)
     version = args.version or default_version()
+    version = version[1:] if version.startswith("v") else version
     if not re.match(r"^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$", version):
         parser.error("version must be X.Y.Z, not %r" % version)
     vib_id = build(version, default_epoch(), args.out)

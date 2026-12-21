@@ -102,6 +102,9 @@ jobs:
         with:
           name: acme-esxi
 
+      - name: Checksums
+        run: sha256sum acme-esxi.vib acme-esxi-offline-bundle.zip > SHA256SUMS
+
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
@@ -109,3 +112,4 @@ jobs:
           files: |
             acme-esxi.vib
             acme-esxi-offline-bundle.zip
+            SHA256SUMS

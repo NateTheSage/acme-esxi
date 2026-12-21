@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 # Copyright Daniel Roesler, under MIT license, see LICENSE at github.com/diafygi/acme-tiny
 #
-# Extended for acme-esxi (changes released under the GNU GPLv3 License):
+# Vendored from acme-tiny 5.0.1 (commit 1858f68, 2021-09-11), plus the upstream
+# fixes from fdb36b2/e6f0933 (accounts without "contact") and f0a2fbc (OpenSSL
+# 4.0 key output). Extended for acme-esxi (changes released under the GNU GPLv3 License):
 #   - DNS-01 challenges through acme_esxi_dns providers (hook, acme-dns, RFC 2136)
 #   - External Account Binding (RFC 8555 section 7.3.4)
 #   - ACME profiles and ARI "replaces" (RFC 9773) in new orders
 #   - Timeouts on every HTTP request
+#   - TLS verified against $SSL_CERT_FILE only, TLS 1.2+, https:// directory URLs only
+#   - Secrets redacted from all output
 # Secrets (EAB HMAC key, DNS credentials) are read from the environment, never argv.
-import argparse, subprocess, json, os, sys, base64, binascii, time, hashlib, hmac, re, copy, textwrap, logging
+import argparse, subprocess, json, os, sys, base64, binascii, time, hashlib, hmac, re, copy, textwrap, logging, ssl
 try:
     from urllib.request import urlopen, Request # Python 3
 except ImportError: # pragma: no cover
@@ -17,13 +21,40 @@ DEFAULT_CA = "https://acme-v02.api.letsencrypt.org" # DEPRECATED! USE DEFAULT_DI
 DEFAULT_DIRECTORY_URL = "https://acme-v02.api.letsencrypt.org/directory"
 HTTP_TIMEOUT = 60
 
+SECRET_SETTINGS = ("EAB_HMAC_KEY", "ACMEDNS_PASSWORD", "RFC2136_TSIG_SECRET")
+
+def redact(text, env=None):
+    """Replace the values of secret settings in text."""
+    env = os.environ if env is None else env
+    for name in SECRET_SETTINGS:
+        value = env.get(name) or ""
+        if len(value) >= 4:
+            text = text.replace(value, "[redacted {0}]".format(name))
+    return text
+
+class RedactingFilter(logging.Filter):
+    def filter(self, record):
+        record.msg, record.args = redact(record.getMessage()), ()
+        return True
+
+def tls_context():
+    """Verify servers against $SSL_CERT_FILE only (when set), with TLS 1.2 or later."""
+    ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
+    if hasattr(ssl, "TLSVersion"):  # Python 3.7+
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # novermin (guarded by hasattr)
+    else:
+        ctx.options |= ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
+    return ctx
+
 LOGGER = logging.getLogger(__name__)
 LOGGER.addHandler(logging.StreamHandler())
+LOGGER.addFilter(RedactingFilter())
 LOGGER.setLevel(logging.INFO)
 
 def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check=False, directory_url=DEFAULT_DIRECTORY_URL, contact=None, check_port=None,
             challenge_type="http-01", dns_provider=None, dns_wait=0, eab_kid=None, eab_hmac_key=None, profile=None, replaces=None):
     directory, acct_headers, alg, jwk = None, None, None, None # global variables
+    ctx = tls_context()
 
     # helper functions - base64 encode for jose spec
     def _b64(b):
@@ -39,8 +70,12 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
 
     # helper function - make request and automatically parse json response
     def _do_request(url, data=None, err_msg="Error", depth=0):
+        # Plain http only for the HTTP-01 self-check against this host; never for the CA.
+        if not url.startswith("https://") and "/.well-known/acme-challenge/" not in url:
+            raise ValueError("{0}: refusing non-https URL {1}".format(err_msg, url))
         try:
-            resp = urlopen(Request(url, data=data, headers={"Content-Type": "application/jose+json", "User-Agent": "acme-esxi (acme-tiny)"}), timeout=HTTP_TIMEOUT)
+            resp = urlopen(Request(url, data=data, headers={"Content-Type": "application/jose+json", "User-Agent": "acme-esxi (acme-tiny)"}), timeout=HTTP_TIMEOUT,
+                           context=ctx if url.startswith("https://") else None)
             resp_data, code, headers = resp.read().decode("utf8"), resp.getcode(), resp.headers
         except IOError as e:
             resp_data = e.read().decode("utf8") if hasattr(e, "read") else str(e)
@@ -94,7 +129,7 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
     # parse account key to get public key
     log.info("Parsing account key...")
     out = _cmd(["openssl", "rsa", "-in", account_key, "-noout", "-text"], err_msg="OpenSSL Error")
-    pub_pattern = r"modulus:[\s]+?00:([a-f0-9\:\s]+?)\npublicExponent: ([0-9]+)"
+    pub_pattern = r"modulus:[\s]*(?:00:)?([a-f0-9\:\s]+?)\npublicExponent: ([0-9]+)"
     pub_hex, pub_exp = re.search(pub_pattern, out.decode('utf8'), re.MULTILINE|re.DOTALL).groups()
     pub_exp = "{0:x}".format(int(pub_exp))
     pub_exp = "0{0}".format(pub_exp) if len(pub_exp) % 2 else pub_exp
@@ -123,6 +158,8 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
     # get the ACME directory of urls
     log.info("Getting directory...")
     directory_url = CA + "/directory" if CA != DEFAULT_CA else directory_url # backwards compatibility with deprecated CA kwarg
+    if not directory_url.startswith("https://"):
+        raise ValueError("refusing to use {0}: the ACME directory URL must be https://".format(directory_url))
     directory, _, _ = _do_request(directory_url, err_msg="Error getting directory")
     log.info("Directory found!")
     meta = directory.get("meta", {})
@@ -142,7 +179,7 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
     log.info("{0} Account ID: {1}".format("Registered!" if code == 201 else "Already registered!", acct_headers['Location']))
     if contact is not None:
         account, _, _ = _send_signed_request(acct_headers['Location'], {"contact": contact}, "Error updating contact details")
-        log.info("Updated contact details:\n{0}".format("\n".join(account['contact'])))
+        log.info("Updated contact details:\n{0}".format("\n".join(account.get('contact') or [])))
 
     # create a new order
     log.info("Creating new order...")

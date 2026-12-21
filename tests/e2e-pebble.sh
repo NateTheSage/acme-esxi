@@ -100,7 +100,16 @@ esac
 EOF
 # A service that must never be run without arguments.
 printf '#!/bin/sh\necho "decoy executed with: [$*]" >> %s/calls.log\n' "$W" > /etc/init.d/zz-decoy
-printf '#!/bin/sh\necho "esxcli $*" >> %s/calls.log\n' "$W" > "$W/stubs/esxcli"
+cat > "$W/stubs/esxcli" << EOF
+#!/bin/sh
+echo "esxcli \$*" >> $W/calls.log
+case "\$*" in
+  "network firewall ruleset list -r "*)
+    printf 'Name        Enabled\n----------  -------\n%s  %s\n' "\$6" "\$(cat $W/fw-\$6 2> /dev/null || echo false)" ;;
+  "network firewall ruleset set -e "*" -r "*) echo "\$6" > $W/fw-\$8 ;;
+esac
+EOF
+echo false > "$W/fw-httpClient"
 printf '#!/bin/sh\ntrue\n' > "$W/stubs/crond"
 printf '#!/bin/sh\nexec python3 "$@"\n' > "$W/stubs/python"
 printf '#!/bin/sh\nshift 4; echo "$*" >> %s/syslog.log\n' "$W" > "$W/stubs/logger"
@@ -108,11 +117,14 @@ chmod +x /usr/sbin/generate-certificates /etc/init.d/* "$W"/stubs/*
 export PATH="$W/stubs:$PATH"
 /etc/init.d/rhttpproxy ssl_reset
 
-# rhttpproxy stand-in for the challenge route: port 80 forwards to 8120
+# rhttpproxy stand-in for the challenge route: port 80 forwards to 8120, but
+# only while endpoints.conf has the route (like rhttpproxy after a restart).
 cat > "$W/fwd.py" << 'PY'
 import http.server, urllib.request
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if "acme-challenge local 8120" not in open("/etc/vmware/rhttpproxy/endpoints.conf").read():
+            self.send_response(404); self.end_headers(); return
         try:
             r = urllib.request.urlopen("http://127.0.0.1:8120" + self.path); b = r.read(); self.send_response(r.status)
         except Exception as e:
@@ -210,7 +222,10 @@ run() {
   echo; echo "== $desc"
   : > "$W/calls.log"; cp "$RUI" "$W/before.crt"
   busybox ash /opt/acme-esxi/renew.sh "$@" > "$W/out.log" 2>&1; RC=$?
+  cat "$W/out.log" >> "$W/all-output.log"
 }
+fw() { cat "$W/fw-httpClient"; }
+no_route() { ! grep -q acme-challenge /etc/vmware/rhttpproxy/endpoints.conf; }
 replaced() { ! cmp -s "$W/before.crt" "$RUI"; }
 unchanged() { cmp -s "$W/before.crt" "$RUI"; }
 same_as() { cmp -s "$1" "$RUI"; }
@@ -240,7 +255,9 @@ check "original self-signed cert backed up" cmp -s "$W/initial.crt" /etc/acme-es
 check "account key migrated to the state dir" cmp -s /opt/acme-esxi/esxi_account.key /etc/acme-esxi/account.key
 check "account key is mode 600" [ "$(stat -c %a /etc/acme-esxi/account.key)" = 600 ]
 check "old weekly cron job replaced by one daily job" eval '[ "$(cron_entries)" = 1 ] && grep -Eq "^[0-9]+ [0-9]+ \* \* \* /bin/sh /opt/acme-esxi/renew.sh renew$" /var/spool/cron/crontabs/root'
-check "rhttpproxy endpoint added" grep -q "acme-challenge local 8120" /etc/vmware/rhttpproxy/endpoints.conf
+check "proxy route removed again after validation" no_route
+check "rhttpproxy restarted to add and to remove the route" [ "$(grep -c "rhttpproxy restart" "$W/calls.log")" = 2 ]
+check "httpClient opened for the run and closed again" eval 'called "set -e true -r httpClient" && called "set -e false -r httpClient" && [ "$(fw)" = false ]'
 check "only init scripts that declare ssl_reset are called" eval 'called "rhttpproxy ssl_reset" && not_called decoy'
 check "no work files left in /tmp" eval '! ls -d /tmp/acme-esxi.* > /dev/null 2>&1'
 check "lock released" [ ! -e /run/acme-esxi.lock ]
@@ -312,6 +329,7 @@ run "CA unreachable, valid cert: keeps it" force-renew
 check "exit 1" [ "$RC" = 1 ]
 check "rui.crt unchanged" unchanged
 check "no self-signed fallback" not_called generate-certificates
+check "route removed and firewall closed after a failure" eval 'no_route && [ "$(fw)" = false ]'
 check "error sent to syslog" grep -q "Keeping the existing certificate" "$W/syslog.log"
 check "last result says failed" grep -q "failed" /etc/acme-esxi/last-result
 set_hostname esxi2.lab.example
@@ -319,6 +337,19 @@ run "CA unreachable, cert for another host name: self-signed fallback"
 check "exit 1" [ "$RC" = 1 ]
 check "generate-certificates called" called generate-certificates
 set_hostname esxi.lab.example
+show_output_on_failure "$before"
+
+before=$FAILURES
+cfg
+echo true > "$W/fw-httpClient"
+run "httpClient already enabled by the admin: left enabled" force-renew
+check "exit 0, no firewall changes" eval '[ "$RC" = 0 ] && not_called "ruleset set" && [ "$(fw)" = true ]'
+echo false > "$W/fw-httpClient"
+cfg 'DIRECTORY_URL="http://localhost:14000/dir"'
+run "plain-http ACME directory: refused" force-renew
+check "exit 1, unchanged" eval '[ "$RC" = 1 ] && unchanged && logged "must be https"'
+run "selftest with a plain-http directory fails" selftest
+check "exit 1 with FAIL line" eval '[ "$RC" = 1 ] && logged "^FAIL  ACME directory.*only https"'
 show_output_on_failure "$before"
 
 before=$FAILURES
@@ -364,11 +395,11 @@ validity_days() {
 
 before=$FAILURES
 cfg "$RFC2136"
-sed -i '/acme-challenge/d' /etc/vmware/rhttpproxy/endpoints.conf
+echo "/.well-known/acme-challenge local 8120 redirect allow" >> /etc/vmware/rhttpproxy/endpoints.conf
 run "dns-01 via RFC 2136 (BIND, TSIG): renews" force-renew
 check "exit 0" [ "$RC" = 0 ]
 check "rui.crt replaced, chains, served" eval 'replaced && chain_ok && served_matches'
-check "no HTTP-01 endpoint needed" eval '! grep -q acme-challenge /etc/vmware/rhttpproxy/endpoints.conf && not_called "rhttpproxy restart"'
+check "route left by an older version removed" eval 'no_route && logged "left by an earlier version"'
 check "TXT record removed afterwards" [ -z "$(txt "$CH")" ]
 show_output_on_failure "$before"
 
@@ -411,8 +442,8 @@ case "\$1" in
   del) printf 'server 127.0.0.1 8053\nzone lab.example\nupdate delete %s. TXT "%s"\nsend\n' "\${2%.}" "\$3" ;;
 esac | nsupdate -k $B/key.conf
 EOF
-chmod 700 /etc/acme-esxi/dns-hook.sh
-printf '%s\n%s\n' "$TSIG_SECRET" "$EAB_KEY" > "$W/secrets"
+chmod 600 /etc/acme-esxi/dns-hook.sh  # not executable: run with /bin/sh
+printf '%s\n' "$TSIG_SECRET" "$EAB_KEY" acme-pass-0123 wrong-acme-pass c2VjcmV0LXRoYXQtYmluZC1kb2VzLW5vdC1rbm93Cg== > "$W/secrets"
 HOOK="CHALLENGE=dns-01
 DNS_PROVIDER=hook
 DNS_HOOK=/etc/acme-esxi/dns-hook.sh
@@ -439,8 +470,8 @@ show_output_on_failure "$before"
 
 before=$FAILURES
 cat > "$W/acmedns.py" << 'PY'
-import http.server, json, subprocess, sys
-keyconf, log = sys.argv[1], sys.argv[2]
+import http.server, json, ssl, subprocess, sys
+keyconf, log, crt, key = sys.argv[1:5]
 values = []
 class H(http.server.BaseHTTPRequestHandler):
     def reply(self, code, body=b""):
@@ -450,8 +481,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if (self.path != "/update" or self.headers.get("X-Api-User") != "acme-user"
-                or self.headers.get("X-Api-Key") != "acme-pass" or body.get("subdomain") != "d420c923"):
-            return self.reply(401, b'{"error": "forbidden"}')
+                or self.headers.get("X-Api-Key") != "acme-pass-0123" or body.get("subdomain") != "d420c923"):
+            # Echo the key back, as a careless server might: it must not reach the logs.
+            return self.reply(401, json.dumps({"error": "forbidden", "key": self.headers.get("X-Api-Key")}).encode())
         values.append(body["txt"]); del values[:-2]  # acme-dns keeps the two latest
         cmds = "server 127.0.0.1 8053\nzone lab.example\nupdate delete d420c923.auth.lab.example. TXT\n"
         cmds += "".join('update add d420c923.auth.lab.example. 60 TXT "%s"\n' % v for v in values) + "send\n"
@@ -459,28 +491,37 @@ class H(http.server.BaseHTTPRequestHandler):
         open(log, "a").write("update %s\n" % body["txt"])
         self.reply(200, json.dumps({"txt": body["txt"]}).encode())
     def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", 8099), H).serve_forever()
+srv = http.server.HTTPServer(("127.0.0.1", 8099), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(crt, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
 PY
-python3 "$W/acmedns.py" "$B/key.conf" "$W/acmedns.log" & PIDS="$PIDS $!"
+python3 "$W/acmedns.py" "$B/key.conf" "$W/acmedns.log" "$P/tls.crt" "$P/tls.key" & PIDS="$PIDS $!"
 nsup "update add $CH. 60 CNAME d420c923.auth.lab.example."
 ACMEDNS="CHALLENGE=dns-01
 DNS_PROVIDER=acme-dns
-ACMEDNS_URL=http://127.0.0.1:8099
+ACMEDNS_URL=https://localhost:8099
 ACMEDNS_USERNAME=acme-user
 ACMEDNS_SUBDOMAIN=d420c923"
 cfg "$ACMEDNS
-ACMEDNS_PASSWORD=acme-pass"
+ACMEDNS_PASSWORD=acme-pass-0123"
 sleep 0.5
 run "selftest with acme-dns" selftest
-check "exit 0, server reachable" eval '[ "$RC" = 0 ] && logged "^PASS .*acme-dns server http://127.0.0.1:8099 is reachable"'
+check "exit 0, server reachable" eval '[ "$RC" = 0 ] && logged "^PASS .*acme-dns server https://localhost:8099 is reachable"'
 run "dns-01 via acme-dns (CNAME delegation): renews" force-renew
 check "exit 0, replaced, served" eval '[ "$RC" = 0 ] && replaced && served_matches'
 check "acme-dns got one update" [ "$(grep -c '^update ' "$W/acmedns.log" 2> /dev/null)" = 1 ]
 cfg "$ACMEDNS
-ACMEDNS_PASSWORD=wrong"
+ACMEDNS_PASSWORD=wrong-acme-pass"
 run "acme-dns with the wrong password: fails, keeps cert" force-renew
 check "exit 1, unchanged" eval '[ "$RC" = 1 ] && unchanged'
 check "error shows the 401" logged "acme-dns update failed: 401"
+check "echoed password redacted" eval 'logged "redacted ACMEDNS_PASSWORD" && ! grep -qF wrong-acme-pass "$W/out.log"'
+cfg "$ACMEDNS
+ACMEDNS_URL=http://localhost:8099
+ACMEDNS_PASSWORD=acme-pass-0123"
+run "acme-dns over plain http: refused" selftest
+check "exit 1 with FAIL line" eval '[ "$RC" = 1 ] && logged "^FAIL .*ACMEDNS_URL must be https"'
 nsup "update delete $CH. CNAME"
 show_output_on_failure "$before"
 
@@ -569,6 +610,9 @@ check "original certificate restored and served" eval 'same_as "$W/initial.crt" 
 check "account key kept" [ -s /etc/acme-esxi/account.key ]
 check "decoy never run" not_called decoy
 show_output_on_failure "$before"
+
+echo; echo "== secrets"
+check "no secret in any output or syslog line, across all runs" eval '[ -s "$W/all-output.log" ] && ! grep -qF -f "$W/secrets" "$W/all-output.log" "$W/syslog.log"'
 
 echo
 if [ "$FAILURES" -gt 0 ]; then

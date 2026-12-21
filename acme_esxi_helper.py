@@ -11,6 +11,10 @@
 #             Check that the ACME directory is reachable and valid.
 #   certid    --cert FILE
 #             Print the certificate's ARI CertID (for "replaces" in new orders).
+#   serve     --dir DIR --port N
+#             HTTP-01 challenge server on 127.0.0.1 and ::1 only. Answers GET and
+#             HEAD for /.well-known/acme-challenge/<token> with files from DIR,
+#             and nothing else.
 """Renewal decisions (ACME Renewal Information, RFC 9773) for acme-esxi."""
 
 import argparse
@@ -18,11 +22,16 @@ import base64
 import binascii
 import calendar
 import json
+import os
 import random
 import re
+import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.request import Request, urlopen
 
 USER_AGENT = "acme-esxi"
@@ -95,9 +104,21 @@ def ari_cert_id(aki_hex, serial_hex):
     return _b64url(binascii.unhexlify(aki_hex)) + "." + _b64url(serial)
 
 
+def tls_context():
+    """Verify servers against SSL_CERT_FILE only (if set), with TLS 1.2 or later."""
+    ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
+    if hasattr(ssl, "TLSVersion"):  # Python 3.7+
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # novermin (guarded by hasattr)
+    else:
+        ctx.options |= ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
+    return ctx
+
+
 def fetch_json(url):
+    if not url.startswith("https://"):
+        raise ValueError("refusing to use {0}: only https:// URLs are allowed".format(url))
     req = Request(url, headers={"User-Agent": USER_AGENT})
-    resp = urlopen(req, timeout=HTTP_TIMEOUT)
+    resp = urlopen(req, timeout=HTTP_TIMEOUT, context=tls_context())
     return json.loads(resp.read().decode("utf8"))
 
 
@@ -154,6 +175,68 @@ def check_directory(directory_url, fetch=fetch_json):
     return "ok"
 
 
+CHALLENGE_PATH = re.compile(r"^/\.well-known/acme-challenge/([A-Za-z0-9_-]{1,256})$")
+
+
+def challenge_handler(directory):
+    """Request handler serving only challenge tokens from directory."""
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "acme-esxi"
+        sys_version = ""
+
+        def _reply(self, code, body=b"", content_type="text/plain"):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self):
+            match = CHALLENGE_PATH.match(self.path)
+            path = os.path.join(directory, match.group(1)) if match else None
+            if not path or not os.path.isfile(path):
+                return self._reply(404, b"not found\n")
+            with open(path, "rb") as f:
+                self._reply(200, f.read(), "application/octet-stream")
+
+        do_HEAD = do_GET
+
+        def _not_allowed(self):
+            self._reply(405, b"method not allowed\n")
+
+        do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _not_allowed
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+class _HTTPServer6(HTTPServer):
+    address_family = socket.AF_INET6
+
+
+def challenge_servers(directory, port):
+    """Bind on 127.0.0.1, and on ::1 where the host has IPv6. Never on other addresses."""
+    handler = challenge_handler(directory)
+    servers = [HTTPServer(("127.0.0.1", port), handler)]
+    try:
+        servers.append(_HTTPServer6(("::1", port), handler))
+    except (OSError, socket.error):
+        pass
+    return servers
+
+
+def serve(directory, port):
+    servers = challenge_servers(directory, port)
+    for srv in servers[1:]:
+        t = threading.Thread(target=srv.serve_forever)
+        t.daemon = True
+        t.start()
+    servers[0].serve_forever()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command")
@@ -165,6 +248,9 @@ def main(argv=None):
     p_dir.add_argument("--directory-url", required=True)
     p_certid = sub.add_parser("certid")
     p_certid.add_argument("--cert", required=True)
+    p_serve = sub.add_parser("serve")
+    p_serve.add_argument("--dir", required=True)
+    p_serve.add_argument("--port", type=int, required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -178,6 +264,8 @@ def main(argv=None):
             if not info["aki"]:
                 raise ValueError("certificate has no authority key identifier")
             print(ari_cert_id(info["aki"], info["serial"]))
+        elif args.command == "serve":
+            serve(args.dir, args.port)
         else:
             parser.print_help()
             return 2

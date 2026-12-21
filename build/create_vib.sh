@@ -9,22 +9,17 @@ LOCALDIR=$(dirname "$(readlink -f "$0")")
 TEMP_DIR=/tmp/acme-esxi-$$
 
 # Ensure prerequisites are installed
-git version > /dev/null 2>&1
-if [ $? -eq 1 ]; then
-  echo "git not installed, exiting..."
-  exit 1
-fi
-
-vibauthor --version > /dev/null 2>&1
-if [ $? -eq 1 ]; then
-  echo "vibauthor not installed, exiting .."
-  exit 1
-fi
+for tool in git vibauthor; do
+  if ! command -v "$tool" > /dev/null 2>&1; then
+    echo "$tool not installed, exiting..."
+    exit 1
+  fi
+done
 
 # Define VIB metadata
 cd "${LOCALDIR}" || exit
 
-VIB_DATE=$(date --date="$(git log -n1 --format="%cd" --date="iso")" '+%Y-%m-%dT%H:%I:%S')
+VIB_DATE=$(date --date="$(git log -n1 --format="%cd" --date="iso")" '+%Y-%m-%dT%H:%M:%S')
 VIB_TAG=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' 2> /dev/null || echo 0.0.1)
 
 # Setting up VIB spec confs
@@ -79,9 +74,12 @@ BIN_DIR=${VIB_PAYLOAD_DIR}/opt/acme-esxi
 INIT_DIR=${VIB_PAYLOAD_DIR}/etc/init.d
 mkdir -p ${BIN_DIR} ${INIT_DIR}
 
-# Copy files to the corresponding locations
-cp ../* ${BIN_DIR} 2>/dev/null
-cp ../acme-esxi ${INIT_DIR}
+# Copy files to the corresponding locations. Only the runtime files are
+# packaged; keep this list in sync with what renew.sh needs.
+for f in renew.sh acme_tiny.py ca-certificates.crt; do
+  cp "../${f}" "${BIN_DIR}/" || exit 1
+done
+cp ../acme-esxi "${INIT_DIR}/" || exit 1
 
 # Ensure that shell scripts are executable
 chmod +x ${INIT_DIR}/acme-esxi ${BIN_DIR}/renew.sh

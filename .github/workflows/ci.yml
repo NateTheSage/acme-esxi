@@ -1,50 +1,100 @@
-name: w2c-letsencrypt-esxi
+name: acme-esxi
 
 on:
   push:
+    branches: ['**']
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
-
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Build
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
+
+      - name: Install BusyBox
+        run: sudo apt-get update -q && sudo apt-get install -y -q busybox
+
+      - name: Syntax check with BusyBox ash (ESXi's /bin/sh)
+        run: |
+          busybox ash -n renew.sh
+          busybox ash -n acme-esxi
+
+      - name: shellcheck
+        run: |
+          shellcheck -s sh renew.sh acme-esxi
+          shellcheck build/create_vib.sh build/build.sh tests/e2e-pebble.sh
+
+  e2e:
+    name: End-to-end (Pebble)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Install Pebble and BusyBox
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@latest \
+                     github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@latest
+          sudo apt-get update -q && sudo apt-get install -y -q busybox
+
+      - name: Run end-to-end test
+        run: sudo PEBBLE_BIN="$(go env GOPATH)/bin" tests/e2e-pebble.sh
+
+  # Builds with the legacy vibauthor Docker image. Only on release tags and
+  # manual runs; see ROADMAP.md (Phase 4) for replacing vibauthor.
+  build:
+    name: Build
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [lint, e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Create VIB and offline bundle
         run: /bin/bash ./build/build.sh
 
       - name: Store VIB and offline bundle
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v7
         with:
-          name: w2c-letsencrypt-esxi
+          name: acme-esxi
           path: |
-            artifacts/w2c-letsencrypt-esxi.vib
-            artifacts/w2c-letsencrypt-esxi-offline-bundle.zip
+            artifacts/acme-esxi.vib
+            artifacts/acme-esxi-offline-bundle.zip
           if-no-files-found: error
-          
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Retrieve build artifacts
-        uses: actions/download-artifact@v2
+        uses: actions/download-artifact@v8
         with:
-          name: w2c-letsencrypt-esxi
+          name: acme-esxi
 
       - name: Create release
-        id: create_release
-        uses: softprops/action-gh-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        uses: softprops/action-gh-release@v3
         with:
-          body: w2c-letsencrypt-esxi
+          body: acme-esxi
           files: |
-            w2c-letsencrypt-esxi.vib
-            w2c-letsencrypt-esxi-offline-bundle.zip
+            acme-esxi.vib
+            acme-esxi-offline-bundle.zip

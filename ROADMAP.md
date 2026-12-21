@@ -17,7 +17,7 @@ Nothing else matters until these are fixed. Today the package can't issue a cert
 |---|---------|-------|-----|
 | 0.1 | Shell syntax error: `if` without `; then`. The whole script fails to parse. | `renew.sh:113-116` | Rewrite the block. |
 | 0.2 | Inverted logic: falls back to a self-signed cert only when `REGENERATE_CERT=false`. | `renew.sh:113` | Use `if [ "$REGENERATE_CERT" = true ]`. |
-| 0.3 | Issuer check `OU="O=Let's Encrypt / CA"` matches no real issuer string, so every weekly run re-issues. That will hit Let's Encrypt rate limits. | `renew.sh:17,63` | Drop the issuer check. Decide "is this ours?" by comparing against a fingerprint we record at install time. |
+| 0.3 | Issuer check `OU="O=Let's Encrypt / CA"` matches no real issuer string, so every weekly run re-issues. That will hit Let's Encrypt rate limits. | `renew.sh:17,63` | Drop the issuer check. Decide "is this ours?" by verifying `rui.crt`'s chain against the configured CA bundle. |
 | 0.4 | Leftover find-and-replace text ("Let's Encrypt / CA / CA"). | `renew.sh:73` | Clean up log messages. |
 | 0.5 | GitHub Actions still references `w2c-letsencrypt-esxi.*`, uses retired `actions/*@v2`, and depends on the CentOS 6 `lamw/vibauthor` image (needs `vsyscall=emulate`). | `.github/workflows/ci.yml` | Replace. See Phase 4. |
 | 0.6 | `create_vib.sh` checks for exit code `1`, but a missing tool returns `127`, so missing tools are never caught. | `build/create_vib.sh:12-22` | Use `command -v`. |
@@ -27,6 +27,22 @@ Nothing else matters until these are fixed. Today the package can't issue a cert
 | 0.10 | Errors `exit` with status 0, so cron and the user never learn about failures. | `renew.sh` (throughout) | Use non-zero exit codes and log at `daemon.err`. |
 | 0.11 | **[verify]** Persistence. `/opt` lives on the ramdisk, so the **account key and any `/etc/acme-esxi/renew.cfg` are probably lost on reboot**. That means a new ACME account on every boot and lost settings. The README's "Persistent" claim is unproven. | `renew.sh:12,20` | Keep state somewhere persistent (see 1.2). |
 | 0.12 | Only HTTP-01 is implemented, so the advertised "not exposed to the Internet" use case works only with a private ACME CA on the LAN. | design | DNS-01 support (Phase 2). Until then, correct the README. |
+
+### Phase 0 status
+
+Done on branch `claude/roadmap-1.0`. Every item below is checked by `tests/e2e-pebble.sh`, which runs `renew.sh` under BusyBox ash against Pebble on a mocked ESXi host. Run against the original script, the same test fails 6 checks.
+
+| # | Status |
+|---|--------|
+| 0.1, 0.2, 0.4 | ✅ Fixed. |
+| 0.3 | ✅ Fixed. The "is this ours?" test is now an `openssl verify` of the installed chain against `SSL_CERT_FILE`. Reproduced first: the original script re-issued on every run. |
+| 0.5 | ◐ Lint (BusyBox `ash -n`, shellcheck) and end-to-end jobs added. Artifact names fixed and actions updated to current majors. The `vibauthor` build job is unverified until Phase 4 replaces it. |
+| 0.6–0.8 | ✅ Fixed. The VIB payload is now exactly `renew.sh`, `acme_tiny.py`, `ca-certificates.crt` and the init script, checked with a stub `vibauthor`. |
+| 0.9 | ✅ `castore.pem` is no longer overwritten. The CA bundle is configurable via `SSL_CERT_FILE` (now documented). |
+| 0.10 | ✅ Fixed. Failures exit 1 and log at `daemon.err`. |
+| 0.11 | ⏳ Open. Needs a real ESXi host; moved to 1.2. |
+| 0.12 | ◐ README corrected and config documented. DNS-01 itself is Phase 2. |
+| new | ✅ The CSR now carries the hostname in subjectAltName as well as CN (Pebble, and potentially other strict CAs, reject CN-only CSRs). The unused 350-line `openssl.cnf` was removed. |
 
 ---
 

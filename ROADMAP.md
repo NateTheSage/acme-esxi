@@ -91,6 +91,9 @@ Done on branch `phase-1`. Covered by `tests/e2e-pebble.sh` (56 checks against Pe
 4. Does the VIB `remove` hook run on upgrade as well as removal?
 5. Does `rhttpproxy` forward `/.well-known/acme-challenge` to `localhost:8120` (so the challenge server can bind to 127.0.0.1 in Phase 3)?
 6. With `execInstalledOnly` on (8.x default), does `/bin/sh /opt/acme-esxi/renew.sh` still run, both from cron and at boot?
+7. Is `httpClient` disabled by default, and does `esxcli network firewall ruleset list -r httpClient` print the `Name Enabled` table that `renew.sh` reads?
+8. How long does the host client drop out when `rhttpproxy` restarts to add and remove the HTTP-01 route?
+9. Does the host client keep working with an EC key (`KEY_TYPE=ec-p256`)?
 
 ---
 
@@ -153,11 +156,31 @@ ESXi is a locked-down appliance and this package runs as root on it, so the bar 
 | 3.10 | Supply chain: an unmaintained third-party Docker image builds the release, and the vendored `acme_tiny.py` has no version pin. | `build/Dockerfile` | Build the VIB with an in-repo script (no `vibauthor`). Pin and attribute the vendored ACME client. Make builds reproducible. |
 | 3.11 | Secrets may end up in logs (EAB keys, DNS tokens, ACME error bodies). | n/a yet | Redact them, and test that redaction works. |
 
+### Phase 3 status
+
+Done on branch `phase-3`. `tests/e2e-pebble.sh` now has 113 checks, including a final one that no secret appears in any output or syslog line across all runs. Unit tests: 41. Four deliberately broken variants were each caught: a proxy route that stays after validation, a firewall ruleset that is never closed again, redaction turned off, and a challenge server that serves any path.
+
+| # | Status |
+|---|--------|
+| 3.1 | ✅ `acme_esxi_helper.py serve`: binds `127.0.0.1` and `::1` only, answers only `GET`/`HEAD` for `/.well-known/acme-challenge/<token>` (token characters checked, no traversal, no listing), `405` for other methods. **[verify]** that `rhttpproxy`'s `local` target reaches it (checklist item 5). |
+| 3.2 | ✅ The route is added for HTTP-01 validation only and removed right after it, on success or failure (and by the exit trap). A permanent route from an older version is removed on the next run. Costs two `rhttpproxy` restarts per HTTP-01 renewal. |
+| 3.3 | ✅ `httpClient` is opened at the start of a run and closed at the end if it was closed before; an admin-enabled ruleset is left alone. **Deviation:** no dedicated narrow ruleset yet, since a custom firewall ruleset in a VIB needs **[verify]** on real hosts; moved to Phase 4. `selftest` warns when `RFC2136_PORT` is not 53. |
+| 3.4 | ✅ (Phase 1) One cleanup trap stops the challenge server, removes the route, restores the firewall and removes work files on every exit path. |
+| 3.5 | ✅ (Phase 2) |
+| 3.6 | ✅ (Phase 0) `castore.pem` is never touched. **Deviation:** no opt-in append, because acme-esxi uses `SSL_CERT_FILE` for its own TLS and nothing else on the host needs the private root. |
+| 3.7 | ✅ (Phase 1) `umask 077`; account and reusable keys in `STATE_DIR` with mode 600. |
+| 3.8 | ✅ One TLS context everywhere (`acme_tiny.py`, helper, acme-dns): `SSL_CERT_FILE` only, hostname checked, TLS 1.2+. `https://` required for the directory, every CA request, ARI and acme-dns; plain HTTP only for the HTTP-01 self-check. |
+| 3.9 | ◐ Nothing executes from writable paths; the DNS hook runs via `/bin/sh` so `execInstalledOnly` doesn't block it. README documents the acceptance-level trade-off and that Secure Boot hosts can't install community VIBs. Releases publish `SHA256SUMS`. Signed artifacts are Phase 4. |
+| 3.10 | ◐ `acme_tiny.py` is pinned and attributed: acme-tiny 5.0.1 (commit `1858f68`), plus two later upstream fixes now ported: accounts without `contact` (Let's Encrypt stopped echoing contacts in 2025, which made `CONTACT_EMAIL` crash against production) and OpenSSL 4.0 key output. Replacing `vibauthor` and reproducible builds stay in Phase 4. |
+| 3.11 | ✅ `EAB_HMAC_KEY`, `ACMEDNS_PASSWORD` and `RFC2136_TSIG_SECRET` are redacted from all client and DNS-helper output, including server error bodies; tested with an acme-dns stand-in that echoes the key back. |
+
 ---
 
 ## Phase 4 — Build, test and release
 
-4.1 **Replace `vibauthor`.** Generate `descriptor.xml` and the vgz payload with a small in-repo script that writes the SHA-256 checksums ESXi 8 requires, then wrap the result in an offline bundle (zip). It should run on any Linux CI runner with no Docker and no `vsyscall` hacks.
+4.1 **Replace `vibauthor`.** Generate `descriptor.xml` and the vgz payload with a small in-repo script that writes the SHA-256 checksums ESXi 8 requires, then wrap the result in an offline bundle (zip). It should run on any Linux CI runner with no Docker and no `vsyscall` hacks. Make the build reproducible (fixed timestamps and file order), and sign release artifacts (e.g. GitHub artifact attestations) next to the `SHA256SUMS` added in Phase 3.
+
+4.1a **Narrow firewall ruleset (from 3.3).** Ship `/etc/vmware/firewall/acme-esxi.xml` with outbound TCP 443 (and 53/UDP+TCP for a non-standard RFC 2136 port, if configured) instead of using `httpClient`, if a VIB can add one on 7.0 U3 and 8.0 U3 **[verify]**.
 
 4.2 **CI (GitHub Actions, current action versions):**
    - `shellcheck` with `sh -n` targeting BusyBox `ash`.
@@ -184,8 +207,21 @@ ESXi is a locked-down appliance and this package runs as root on it, so the bar 
 - No inbound exposure is required (DNS-01), and HTTP-01 leaves nothing open afterwards.
 - The README says plainly what is supported. After 1.0 the project moves to **maintenance mode**: fixes only for CA protocol changes and ESXi breakage.
 
+## Later
+
+- `KEY_TYPE=rsa-8192` (or any RSA size from 2048 to 8192, which VMware documents for ESXi), for users who want a larger key than 4096. Generating an 8192-bit key on a small host takes minutes, so it should log that it is slow.
+
+### Best-effort support for ESXi 6.5 and 6.7 (after 1.0)
+
+Both are end-of-life, but some homelabs still run them. No separate backport looks necessary: the code already targets Python 3.5 and OpenSSL 1.0.x for ESXi 7.0. Reported versions (from a third-party blog, not VMware docs): Python 3.5.6 on 6.5 U3 and 3.5.10 on 6.7 U3. ESXi 7.0 uses the OpenSSL 1.0.2 series, and 6.7 points to 1.0.2k too. Every `openssl` command and option the scripts use exists in 1.0.2.
+
+1. **Confirm on real hosts** (needs 6.5 U3 and 6.7 U3 installers): `python3 --version; openssl version`, then the real-host checklist above. 6.x has no `execInstalledOnly`, but check which `/etc/init.d` scripts handle `ssl_reset`, the `endpoints.conf` format, and the `esxcli network firewall ruleset list` output.
+2. **CI:** run the unit tests (and if possible the e2e test) on Python 3.5 with OpenSSL 1.0.2 or 1.1.0, e.g. in a `python:3.5` container, so the 3.5 floor is actually tested and not only checked by `vermin`.
+3. **Docs:** list 6.5/6.7 in the README as "best effort, untested by maintainers" rather than supported, with a known-issues note for anything the host tests turn up.
+4. **Out of scope:** ESXi 6.0 and earlier ship Python 2.7, which would need a real port of the helpers.
+
 ## Open decisions
 
 1. ~~**ACME client:**~~ **Decided:** extend the vendored `acme_tiny.py` (done in Phase 2).
-2. **Support floor:** confirm dropping ESXi 6.x and 7.0 before U3.
+2. **Support floor:** confirm dropping 7.0 before U3. 6.5/6.7: best effort after 1.0 (see "Later"); 6.0 and earlier: out of scope.
 3. ~~**Built-in DNS providers:**~~ **Decided:** hook, acme-dns and RFC 2136 (done in Phase 2). Provider-specific APIs (Cloudflare etc.) stay out of scope; the hook covers them.

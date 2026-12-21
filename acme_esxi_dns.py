@@ -23,6 +23,7 @@ import json
 import os
 import random
 import socket
+import ssl
 import struct
 import subprocess
 import time
@@ -240,8 +241,35 @@ def build_update(zone, records, msg_id=None):
 
 # --- Providers ---------------------------------------------------------------------
 
+def tls_context():
+    """Verify servers against $SSL_CERT_FILE only (when set), with TLS 1.2 or later."""
+    ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
+    if hasattr(ssl, "TLSVersion"):  # Python 3.7+
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # novermin (guarded by hasattr)
+    else:
+        ctx.options |= ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
+    return ctx
+
+
+SECRET_SETTINGS = ("EAB_HMAC_KEY", "ACMEDNS_PASSWORD", "RFC2136_TSIG_SECRET")
+
+
+def redact(text, env=None):
+    """Replace the values of secret settings in text."""
+    env = os.environ if env is None else env
+    for name in SECRET_SETTINGS:
+        value = env.get(name) or ""
+        if len(value) >= 4:
+            text = text.replace(value, "[redacted {0}]".format(name))
+    return text
+
+
 class HookProvider(object):
-    """Calls <script> add|del <fqdn> <value>. The script must exit 0 on success."""
+    """Runs /bin/sh <script> add|del <fqdn> <value>; the script must exit 0 on success.
+
+    Through /bin/sh, so the script needs no execute bit and still runs on ESXi 8
+    with execInstalledOnly, which only lets files installed from VIBs execute.
+    """
 
     def __init__(self, script):
         if not script:
@@ -249,7 +277,7 @@ class HookProvider(object):
         self.script = script
 
     def _run(self, action, fqdn, value):
-        rc = subprocess.call([self.script, action, fqdn, value])
+        rc = subprocess.call(["/bin/sh", self.script, action, fqdn, value])
         if rc != 0:
             raise DnsError("DNS hook {0} {1} failed with exit code {2}".format(self.script, action, rc))
 
@@ -271,6 +299,8 @@ class AcmeDnsProvider(object):
                                   ("ACMEDNS_PASSWORD", password), ("ACMEDNS_SUBDOMAIN", subdomain)) if not v]
         if missing:
             raise DnsError("acme-dns needs " + ", ".join(missing))
+        if not url.startswith("https://"):
+            raise DnsError("ACMEDNS_URL must be https:// (the password is sent with every update)")
         self.url, self.username, self.password, self.subdomain = url.rstrip("/"), username, password, subdomain
         self.count = 0
 
@@ -283,7 +313,7 @@ class AcmeDnsProvider(object):
             "X-Api-User": self.username, "X-Api-Key": self.password,
             "Content-Type": "application/json", "User-Agent": "acme-esxi"})
         try:
-            urlopen(req, timeout=30).read()
+            urlopen(req, timeout=30, context=tls_context()).read()
         except IOError as e:
             detail = e.read().decode("utf8", "replace") if hasattr(e, "read") else str(e)
             raise DnsError("acme-dns update failed: {0} {1}".format(getattr(e, "code", ""), detail).strip())
@@ -390,14 +420,15 @@ def check(names, env=None):
     env = os.environ if env is None else env
     provider = provider_from_env(env)
     if isinstance(provider, HookProvider):
-        if not os.access(provider.script, os.X_OK):
-            raise DnsError("DNS_HOOK {0} is not an executable file".format(provider.script))
-        return "hook {0} is executable".format(provider.script)
+        if not (os.path.isfile(provider.script) and os.access(provider.script, os.R_OK)):
+            raise DnsError("DNS_HOOK {0} is not a readable file".format(provider.script))
+        return "hook {0} is readable (run with /bin/sh)".format(provider.script)
     if isinstance(provider, AcmeDnsProvider):
         if len(names) > 2:
             raise DnsError("acme-dns holds at most two TXT values but {0} names are configured".format(len(names)))
         try:
-            urlopen(Request(provider.url + "/health", headers={"User-Agent": "acme-esxi"}), timeout=30).read()
+            urlopen(Request(provider.url + "/health", headers={"User-Agent": "acme-esxi"}), timeout=30,
+                    context=tls_context()).read()
         except IOError as e:
             raise DnsError("acme-dns server {0} is not reachable: {1}".format(provider.url, e))
         return "acme-dns server {0} is reachable".format(provider.url)
@@ -417,7 +448,7 @@ def main(argv=None):
     try:
         print(check(argv[1:]))
     except (DnsError, socket.error) as e:
-        sys.stderr.write("{0}\n".format(e))
+        sys.stderr.write("{0}\n".format(redact(str(e))))
         return 1
     return 0
 

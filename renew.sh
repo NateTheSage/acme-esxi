@@ -201,9 +201,13 @@ die() {
 WORK=""
 HTTP_PID=""
 HAVE_LOCK=""
+ROUTE_ADDED=""
+FIREWALL_OPENED=""
 cleanup() {
   rc=$?
-  if [ -n "$HTTP_PID" ]; then kill "$HTTP_PID" 2>/dev/null || true; fi
+  stop_challenge_server
+  remove_route
+  close_firewall
   if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
   if [ -n "$HAVE_LOCK" ]; then rm -rf "$LOCKDIR"; fi
   exit "$rc"
@@ -268,8 +272,26 @@ is_expired() {
   ! openssl x509 -checkend 0 -noout -in "$1" > /dev/null 2>&1
 }
 
-ensure_firewall() {
-  esxcli network firewall ruleset set -e true -r httpClient
+# Outbound HTTP/HTTPS (the httpClient ruleset) is opened for the run only, and
+# closed again afterwards if it was closed before.
+open_firewall() {
+  state=$(esxcli network firewall ruleset list -r httpClient 2>/dev/null | awk '$1 == "httpClient" { print $2 }')
+  case "$state" in
+    true) ;;
+    false)
+      esxcli network firewall ruleset set -e true -r httpClient || return 1
+      FIREWALL_OPENED=1 ;;
+    *)
+      log_error "Warning: could not read the httpClient firewall ruleset; enabling it and leaving it enabled."
+      esxcli network firewall ruleset set -e true -r httpClient || return 1 ;;
+  esac
+}
+
+close_firewall() {
+  [ -n "$FIREWALL_OPENED" ] || return 0
+  FIREWALL_OPENED=""
+  esxcli network firewall ruleset set -e false -r httpClient \
+    || log_error "Warning: could not disable the httpClient firewall ruleset again."
 }
 
 # Run daily at a random time per host so hosts don't all hit the CA at once.
@@ -294,11 +316,32 @@ remove_cron_entries() {
   rm -f "$tmp"
 }
 
-ensure_endpoint() {
+# The rhttpproxy route for HTTP-01 exists only while a challenge is answered.
+add_route() {
   if ! grep -q "acme-challenge" "$ENDPOINTS_CONF"; then
-    echo "/.well-known/acme-challenge local $CHALLENGE_PORT redirect allow" >> "$ENDPOINTS_CONF"
-    /etc/init.d/rhttpproxy restart
+    echo "/.well-known/acme-challenge local $CHALLENGE_PORT redirect allow" >> "$ENDPOINTS_CONF" || return 1
+    /etc/init.d/rhttpproxy restart > /dev/null 2>&1 || log_error "Warning: rhttpproxy restart failed."
   fi
+  ROUTE_ADDED=1
+}
+
+# Remove the route if this run added it ($1 = force: also one left by an older version).
+remove_route() {
+  [ -n "$ROUTE_ADDED" ] || [ "${1:-}" = force ] || return 0
+  ROUTE_ADDED=""
+  grep -q "acme-challenge" "$ENDPOINTS_CONF" 2>/dev/null || return 0
+  tmp="$ENDPOINTS_CONF.acme-esxi.$$"
+  grep -v "acme-challenge" "$ENDPOINTS_CONF" > "$tmp" || true
+  cat "$tmp" > "$ENDPOINTS_CONF"
+  rm -f "$tmp"
+  /etc/init.d/rhttpproxy restart > /dev/null 2>&1 || log_error "Warning: rhttpproxy restart failed."
+}
+
+stop_challenge_server() {
+  [ -n "$HTTP_PID" ] || return 0
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
 }
 
 # Make ESXi pick up a new rui.crt/rui.key. Only init scripts that declare an
@@ -463,10 +506,14 @@ issue() {
   set -- --account-key "$ACCOUNTKEY" --csr "$WORK/domain.csr" --directory-url "$directory" --challenge "$CHALLENGE"
   if [ "$CHALLENGE" = dns-01 ]; then
     set -- "$@" --dns-wait "$DNS_PROPAGATION_SECONDS"
+    if grep -q "acme-challenge" "$ENDPOINTS_CONF" 2>/dev/null; then
+      log "Removing the HTTP-01 proxy route left by an earlier version (not needed for dns-01)."
+      remove_route force
+    fi
   else
-    ensure_endpoint || return 1
-    # Serve only the challenge directory; keys stay outside the web root.
-    (cd "$WORK/www" && exec python -m http.server "$CHALLENGE_PORT") > /dev/null 2>&1 &
+    add_route || return 1
+    # Loopback only, GET/HEAD for challenge tokens only; keys stay outside the web root.
+    python "$HELPER" serve --dir "$WORK/www/.well-known/acme-challenge" --port "$CHALLENGE_PORT" > /dev/null 2>&1 &
     HTTP_PID=$!
     set -- "$@" --acme-dir "$WORK/www/.well-known/acme-challenge"
   fi
@@ -481,17 +528,18 @@ issue() {
   fi
 
   # Secrets reach the client through its environment only, never its command line.
-  if ! (
+  issued=0
+  (
     export EAB_HMAC_KEY DNS_PROVIDER DNS_HOOK ACMEDNS_URL ACMEDNS_USERNAME ACMEDNS_PASSWORD ACMEDNS_SUBDOMAIN \
       RFC2136_SERVER RFC2136_PORT RFC2136_PROTOCOL RFC2136_ZONE RFC2136_TSIG_NAME RFC2136_TSIG_ALGORITHM RFC2136_TSIG_SECRET
     exec python "$LOCALDIR/acme_tiny.py" "$@"
-  ) > "$WORK/domain.crt"; then
+  ) > "$WORK/domain.crt" || issued=1
+  # Close the HTTP-01 path as soon as validation is over, whether or not it worked.
+  stop_challenge_server
+  remove_route
+  if [ "$issued" != 0 ]; then
     log_error "The ACME CA did not issue a certificate."
     return 1
-  fi
-  if [ -n "$HTTP_PID" ]; then
-    kill "$HTTP_PID" 2>/dev/null || true
-    HTTP_PID=""
   fi
 }
 
@@ -541,7 +589,7 @@ cmd_renew() {
   warn_key_type
   acquire_lock
   ensure_cron
-  ensure_firewall
+  open_firewall || die "Could not enable outbound HTTPS (httpClient firewall ruleset)."
 
   if [ "$force" = 1 ]; then
     log "Forced renewal requested."
@@ -579,7 +627,7 @@ cmd_dry_run() {
   check_fqdn
   warn_key_type
   acquire_lock
-  ensure_firewall
+  open_firewall || die "Could not enable outbound HTTPS (httpClient firewall ruleset)."
   directory=$(dry_run_directory)
   log "Dry run against $directory ($CHALLENGE). Nothing will be installed."
   issue "$directory" || die "Dry run failed: no certificate issued."
@@ -609,13 +657,7 @@ cmd_uninstall() {
   kill -HUP "$(pidof crond)" 2>/dev/null || true
   remove_cron_entries
   crond 2>/dev/null || true
-  if grep -q "acme-challenge" "$ENDPOINTS_CONF" 2>/dev/null; then
-    tmp="$ENDPOINTS_CONF.acme-esxi.$$"
-    grep -v "acme-challenge" "$ENDPOINTS_CONF" > "$tmp" || true
-    cat "$tmp" > "$ENDPOINTS_CONF"
-    rm -f "$tmp"
-    /etc/init.d/rhttpproxy restart || true
-  fi
+  remove_route force
   if is_ours "$VMWARE_CRT"; then
     if [ -e "$BACKUP_DIR/original.crt" ]; then
       log "Restoring the certificate that was installed before acme-esxi."
@@ -693,10 +735,20 @@ cmd_selftest() {
   else
     bad "state directory $STATE_DIR is not writable"
   fi
+  # Opened for the check like for a renewal, and restored on exit.
+  if open_firewall; then
+    if [ -n "$FIREWALL_OPENED" ]; then
+      ok "httpClient firewall ruleset is off between runs (acme-esxi opens it during runs)"
+    else
+      ok "httpClient firewall ruleset is enabled"
+    fi
+  else
+    bad "could not enable the httpClient firewall ruleset"
+  fi
   if out=$(python "$HELPER" directory --directory-url "$DIRECTORY_URL" 2>&1); then
     ok "ACME directory $DIRECTORY_URL is reachable"
   else
-    bad "ACME directory $DIRECTORY_URL: $out (is the httpClient firewall ruleset enabled?)"
+    bad "ACME directory $DIRECTORY_URL: $out"
   fi
   case "$KEY_TYPE" in
     rsa-2048|rsa-3072|rsa-4096) ok "key type $KEY_TYPE" ;;
@@ -719,6 +771,9 @@ cmd_selftest() {
         ok "validation dns-01 via ${DNS_PROVIDER}: $out"
       else
         bad "validation dns-01: $out"
+      fi
+      if [ "$DNS_PROVIDER" = rfc2136 ] && [ "$RFC2136_PORT" != 53 ]; then
+        warn "RFC2136_PORT=$RFC2136_PORT: ESXi's firewall allows outbound DNS on port 53 only (the dns ruleset); another port needs a custom ruleset"
       fi ;;
     *) bad "CHALLENGE must be http-01 or dns-01 (got '$CHALLENGE')" ;;
   esac

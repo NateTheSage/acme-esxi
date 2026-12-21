@@ -16,6 +16,35 @@ Features:
 - **Any ACME CA**: Let's Encrypt, ZeroSSL and other CAs that need External Account Binding, or a private CA such as [LabCA](https://github.com/hakwerk/labca) or step-ca. ACME profiles are supported too
 - **Dry runs**: `renew.sh dry-run` gets a certificate from a staging CA and installs nothing
 
+## Installation
+
+Download `acme-esxi.vib` (or the offline bundle) and `SHA256SUMS` from the [releases](https://github.com/NateTheSage/acme-esxi/releases), check the checksum, copy the file to the host, then over SSH:
+
+```bash
+esxcli software acceptance set --level=CommunitySupported
+```
+
+```bash
+esxcli software vib install -v /tmp/acme-esxi.vib
+```
+
+Configure it (see below), then run `/opt/acme-esxi/renew.sh selftest` and `/opt/acme-esxi/renew.sh renew`. To remove it:
+
+```bash
+esxcli software vib remove -n acme-esxi
+```
+
+## Security
+
+acme-esxi runs as root on a locked-down appliance, so it keeps what it opens to the minimum and only for as long as a run takes.
+
+- **Unsigned, community-supported VIB.** Installing it means lowering the host's acceptance level to `CommunitySupported`, which also allows other unsigned VIBs. With **UEFI Secure Boot** enabled, ESXi does not allow that level at all, so acme-esxi cannot be installed on such hosts. Check the download against `SHA256SUMS` before installing.
+- **Nothing runs from writable locations.** Everything that executes is installed by the VIB under `/opt/acme-esxi`, so it keeps working with `execInstalledOnly` (on by default in ESXi 8). The DNS hook is run with `/bin/sh` for the same reason; it needs no execute bit.
+- **Firewall.** The `httpClient` ruleset (outbound HTTP/HTTPS) is enabled at the start of a run and disabled again at the end if it was disabled before. If you enabled it yourself, it is left alone. RFC 2136 updates use ESXi's `dns` ruleset (port 53, enabled by default).
+- **HTTP-01** opens nothing permanently. The `rhttpproxy` route for `/.well-known/acme-challenge/` is added for the validation only (`rhttpproxy` restarts to add and to remove it, a brief interruption of the host client), and the challenge server listens on `127.0.0.1`/`::1` only and answers nothing but `GET` for challenge tokens. DNS-01 needs no inbound path at all.
+- **TLS.** The CA, ARI and acme-dns are reached over `https://` only (TLS 1.2+), verified against `SSL_CERT_FILE` and nothing else, so a private CA's bundle pins trust to that CA.
+- **Secrets** (`EAB_HMAC_KEY`, `ACMEDNS_PASSWORD`, `RFC2136_TSIG_SECRET`) are passed to the ACME client in its environment, never on a command line, and are redacted from everything it logs, including error responses from servers. The config file must be root-owned and not group/world-writable. Keys are created with `umask 077`; ESXi's `castore.pem` is never touched.
+
 ## How validation works
 
 The CA has to see proof that you control the host name. Pick one with `CHALLENGE`:
@@ -27,7 +56,7 @@ The CA has to see proof that you control the host name. Pick one with `CHALLENGE
 |----------|--------------|------------------------|
 | `acme-dns` (recommended) | Register once with an [acme-dns](https://github.com/joohoi/acme-dns) server and add a CNAME from `_acme-challenge.<host-fqdn>` to the `fulldomain` it gives you. | Can change only that one TXT record. One registration covers up to two names. |
 | `rfc2136` | Dynamic DNS update (RFC 2136) signed with a TSIG key (`hmac-sha256/384/512`). Works with BIND, Knot, PowerDNS and others; not Windows DNS, which only offers GSS-TSIG. | A TSIG key. Allow it to update only `_acme-challenge` TXT records (BIND: `update-policy { grant <key> name _acme-challenge.<host-fqdn>. TXT; };`). |
-| `hook` | Runs `DNS_HOOK add\|del <fqdn> <value>` for any other provider. The script must exit 0 and return only once the record is visible to the CA. | Whatever your script uses. |
+| `hook` | Runs `/bin/sh DNS_HOOK add\|del <fqdn> <value>` for any other provider. The script must exit 0 and return only once the record is visible to the CA. | Whatever your script uses. |
 
 Secrets reach the ACME client through its environment only, never its command line, so they don't show up in `ps`.
 
@@ -41,9 +70,9 @@ Run on the host (SSH) as `/opt/acme-esxi/renew.sh <command>`:
 | `force-renew` | Renew now, whatever the expiry. |
 | `status` | Show the certificate, whether it is due, the schedule and the last result. |
 | `dry-run` | Get a certificate from a test CA (`DRY_RUN_DIRECTORY_URL`, by default Let's Encrypt staging when using Let's Encrypt) with the full configuration, and install nothing. |
-| `selftest` | Check host name, tools, CA bundle, config and state directory, key type and EAB settings, that the ACME CA is reachable, and for DNS-01 that the provider answers (for RFC 2136, that the server accepts the TSIG key). Changes nothing. |
+| `selftest` | Check host name, tools, CA bundle, config and state directory, key type and EAB settings, that the ACME CA is reachable, and for DNS-01 that the provider answers (for RFC 2136, that the server accepts the TSIG key). Changes nothing (the firewall is opened for the check like for a run, and restored). |
 | `revert` | Re-install the certificate that was active before the last install (run it again to swap back). |
-| `uninstall` | Remove the cron job and proxy route and restore the pre-acme-esxi certificate. VIB removal runs this. |
+| `uninstall` | Remove the cron job (and any proxy route left by an older version) and restore the pre-acme-esxi certificate. VIB removal runs this. |
 
 Exit codes: `0` success or nothing to do, `1` failure, `2` usage error, `75` another run is in progress.
 
@@ -68,7 +97,7 @@ All settings are optional.
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `DIRECTORY_URL` | Let's Encrypt production | ACME directory URL. Use `https://acme-staging-v02.api.letsencrypt.org/directory` for testing. |
-| `SSL_CERT_FILE` | bundled ISRG Root X1/X2 | CA bundle used to verify the ACME server's TLS certificate **and** to recognise certificates this tool installed. For a private CA, point it at a file containing that CA's root. |
+| `SSL_CERT_FILE` | bundled ISRG Root X1/X2 | CA bundle used to verify the ACME server's TLS certificate **and** to recognise certificates this tool installed. For a private CA, point it at a file containing that CA's root. It is also the trust store for an acme-dns server: add that server's root if it differs. |
 | `CONTACT_EMAIL` | empty | Contact address registered with the CA account. |
 | `ACME_PROFILE` | empty (CA default) | Certificate profile to request, if the CA offers profiles (Let's Encrypt: `classic`, `tlsserver`, `shortlived`). An unknown profile is an error that lists the offered ones. |
 | `EAB_KID`, `EAB_HMAC_KEY` | empty | External Account Binding key id and HMAC key, for CAs that require it (ZeroSSL, some private CAs). Set both or neither. |
@@ -116,10 +145,12 @@ Logs go to syslog (`daemon` facility, tag `acme-esxi`).
 - `RENEW_DAYS` no longer defaults to 30. Set it explicitly to keep a fixed renewal window.
 - The config file is no longer run as a shell script. Plain `KEY=value` lines work as before; anything that relied on shell expansion (`$(...)`, `$OTHER_VAR`) now stays literal. The file must be owned by root and not group- or world-writable.
 - New keys are RSA 2048 rather than RSA 4096 (set `KEY_TYPE=rsa-4096` to keep the old size).
+- The HTTP-01 proxy route is no longer permanent, and the `httpClient` firewall ruleset is turned off again after each run if it was off before. A route left by an older version is removed on the next run.
+- `DIRECTORY_URL` and `ACMEDNS_URL` must be `https://`. `SSL_CERT_FILE` is now the only trust store used for them (the system's CA store is not consulted).
 
 ## Supported versions
 
-The 1.0 target is **ESXi 7.0 U3 and 8.0 U3** (including the free 8.0 U3e edition). ESXi 6.x is end-of-life and no longer supported. Releases before this rework were reported working on 6.5, 6.7 and 7.0; the reworked scripts have not been tested on real hardware yet.
+The 1.0 target is **ESXi 7.0 U3 and 8.0 U3** (including the free 8.0 U3e edition). ESXi 6.x is end-of-life and not supported for 1.0; best-effort support for 6.5 and 6.7 is planned for later (see the roadmap). Releases before this rework were reported working on 6.5, 6.7 and 7.0; the reworked scripts have not been tested on real hardware yet.
 
 Requirements on the host are what ESXi ships: BusyBox `sh`, `openssl` and Python 3.5 or later.
 

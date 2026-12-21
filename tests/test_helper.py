@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -151,6 +152,64 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(h.check_directory("https://ca/dir", fetch=self.no_ari), "ok")
         with self.assertRaises(ValueError):
             h.check_directory("https://ca/dir", fetch=lambda url: {"hello": "world"})
+
+
+class ChallengeServerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.www = os.path.join(self.tmp, "www")
+        os.mkdir(self.www)
+        with open(os.path.join(self.www, "tok_en-1"), "w") as f:
+            f.write("tok_en-1.thumbprint")
+        with open(os.path.join(self.tmp, "account.key"), "w") as f:
+            f.write("SECRET KEY")
+        self.servers = h.challenge_servers(self.www, 0)
+        for srv in self.servers:
+            t = threading.Thread(target=srv.serve_forever)
+            t.daemon = True
+            t.start()
+        self.port = self.servers[0].server_address[1]
+
+    def tearDown(self):
+        for srv in self.servers:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(self.tmp)
+
+    def request(self, method, path):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp.status, body
+
+    def test_loopback_only(self):
+        self.assertEqual(self.servers[0].server_address[0], "127.0.0.1")
+        for srv in self.servers[1:]:
+            self.assertEqual(srv.server_address[0], "::1")
+
+    def test_serves_token(self):
+        self.assertEqual(self.request("GET", "/.well-known/acme-challenge/tok_en-1"), (200, b"tok_en-1.thumbprint"))
+        self.assertEqual(self.request("HEAD", "/.well-known/acme-challenge/tok_en-1"), (200, b""))
+
+    def test_nothing_else(self):
+        for path in ("/.well-known/acme-challenge/../account.key", "/.well-known/acme-challenge/%2e%2e/account.key",
+                     "/account.key", "/www/tok_en-1", "/", "/.well-known/acme-challenge/",
+                     "/.well-known/acme-challenge/missing", "/.well-known/acme-challenge/tok_en-1?x=1"):
+            status, body = self.request("GET", path)
+            self.assertEqual(status, 404, path)
+            self.assertNotIn(b"SECRET", body)
+
+    def test_get_only(self):
+        for method in ("POST", "PUT", "DELETE", "OPTIONS"):
+            self.assertEqual(self.request(method, "/.well-known/acme-challenge/tok_en-1")[0], 405, method)
+
+
+class HttpsOnlyTest(unittest.TestCase):
+    def test_fetch_json_refuses_http(self):
+        self.assertRaisesRegex(ValueError, "only https", h.fetch_json, "http://ca.example/directory")
 
 
 if __name__ == "__main__":

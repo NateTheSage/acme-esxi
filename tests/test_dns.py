@@ -8,6 +8,7 @@ import base64
 import hmac
 import os
 import shutil
+import ssl
 import stat
 import struct
 import sys
@@ -131,6 +132,34 @@ class ProviderSettingsTest(unittest.TestCase):
         self.assertRaisesRegex(d.DnsError, "at most two", d.check, ["a.example", "b.example", "c.example"], env)
 
 
+class SecurityTest(unittest.TestCase):
+    def test_acme_dns_requires_https(self):
+        self.assertRaisesRegex(d.DnsError, "https", d.AcmeDnsProvider, "http://auth.example", "u", "p", "s")
+
+    def test_redact(self):
+        env = {"ACMEDNS_PASSWORD": "hunter2-password", "RFC2136_TSIG_SECRET": SECRET, "EAB_HMAC_KEY": ""}
+        text = d.redact("401 bad key hunter2-password for " + SECRET, env)
+        self.assertNotIn("hunter2-password", text)
+        self.assertNotIn(SECRET, text)
+        self.assertIn("[redacted ACMEDNS_PASSWORD]", text)
+        self.assertEqual(d.redact("nothing secret", env), "nothing secret")
+
+    def test_tls_context_uses_only_ssl_cert_file(self):
+        old = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                                                   "ca-certificates.crt")
+        try:
+            ctx = d.tls_context()
+        finally:
+            if old is None:
+                del os.environ["SSL_CERT_FILE"]
+            else:
+                os.environ["SSL_CERT_FILE"] = old
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(len(ctx.get_ca_certs()), 2)  # ISRG Root X1 and X2, nothing from the system store
+
+
 class HookTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -156,11 +185,16 @@ class HookTest(unittest.TestCase):
     def test_failure(self):
         self.assertRaisesRegex(d.DnsError, "exit code 3", d.HookProvider(self.hook(3)).add, "x.example", "tok")
 
-    def test_check_needs_executable(self):
-        path = os.path.join(self.tmp, "nope.sh")
-        open(path, "w").close()
-        self.assertRaisesRegex(d.DnsError, "not an executable", d.check, ["x.example"],
-                               {"DNS_PROVIDER": "hook", "DNS_HOOK": path})
+    def test_runs_without_execute_bit(self):
+        # Run through /bin/sh, as ESXi 8 (execInstalledOnly) won't execute files from datastores.
+        path = self.hook(0)
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        d.HookProvider(path).add("x.example", "tok")
+        self.assertIn("readable", d.check(["x.example"], {"DNS_PROVIDER": "hook", "DNS_HOOK": path}))
+
+    def test_check_needs_file(self):
+        self.assertRaisesRegex(d.DnsError, "not a readable file", d.check, ["x.example"],
+                               {"DNS_PROVIDER": "hook", "DNS_HOOK": os.path.join(self.tmp, "missing.sh")})
 
 
 if __name__ == "__main__":

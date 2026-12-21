@@ -251,16 +251,25 @@ def tls_context():
     return ctx
 
 
-SECRET_SETTINGS = ("EAB_HMAC_KEY", "ACMEDNS_PASSWORD", "RFC2136_TSIG_SECRET")
+REDACTED_SETTINGS = ("EAB_HMAC_KEY", "ACMEDNS_PASSWORD", "RFC2136_TSIG_SECRET")
 
 
 def redact(text, env=None):
     """Replace the values of secret settings in text."""
     env = os.environ if env is None else env
-    for name in SECRET_SETTINGS:
+    for name in REDACTED_SETTINGS:
         value = env.get(name) or ""
-        if len(value) >= 4:
-            text = text.replace(value, "[redacted {0}]".format(name))
+        if len(value) < 4:  # too short to tell apart from ordinary text
+            continue
+        # Copy the text around each match; the secret itself never reaches the output.
+        marker, parts, start = "[redacted {0}]".format(name), [], 0
+        index = text.find(value)
+        while index >= 0:
+            parts.extend((text[start:index], marker))
+            start = index + len(value)
+            index = text.find(value, start)
+        parts.append(text[start:])
+        text = "".join(parts)
     return text
 
 

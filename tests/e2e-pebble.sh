@@ -536,6 +536,12 @@ check "warns that VMware documents only RSA" logged "VMware documents only RSA"
 cfg "KEY_TYPE=dsa"
 run "unknown KEY_TYPE" force-renew
 check "exit 1, unchanged" eval '[ "$RC" = 1 ] && unchanged && logged "Unknown KEY_TYPE"'
+cfg "EXTRA_SANS=\"*.lab.example\""
+run "wildcard in EXTRA_SANS" force-renew
+check "exit 1, unchanged, says why" eval '[ "$RC" = 1 ] && unchanged && logged "Invalid host name .\\*.lab.example."'
+cfg "EXTRA_SANS=\"ok.lab.example,IP:10.0.0.1\""
+run "openssl syntax in EXTRA_SANS" force-renew
+check "exit 1, unchanged" eval '[ "$RC" = 1 ] && unchanged && logged "Invalid host name"'
 show_output_on_failure "$before"
 
 before=$FAILURES

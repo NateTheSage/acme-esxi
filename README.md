@@ -18,7 +18,7 @@ Features:
 
 ## Installation
 
-Download `acme-esxi.vib` (or the offline bundle) and `SHA256SUMS` from the [releases](https://github.com/NateTheSage/acme-esxi/releases), check the checksum, copy the file to the host, then over SSH:
+Download `acme-esxi.vib` (or the offline bundle) and `SHA256SUMS` from the [releases](https://github.com/NateTheSage/acme-esxi/releases) and check the checksum (`sha256sum -c --ignore-missing SHA256SUMS`). With the GitHub CLI you can also check that the file was built by this repository's CI: `gh attestation verify acme-esxi.vib --repo NateTheSage/acme-esxi`. Copy the file to the host, then over SSH:
 
 ```bash
 esxcli software acceptance set --level=CommunitySupported
@@ -157,13 +157,20 @@ Requirements on the host are what ESXi ships: BusyBox `sh`, `openssl` and Python
 ## Development
 
 - `tests/e2e-pebble.sh` runs `renew.sh` end-to-end against [Pebble](https://github.com/letsencrypt/pebble) and a real BIND server on a mocked ESXi host (Linux, root; needs `bind9` and `bind9-dnsutils`). It covers HTTP-01 and DNS-01 (RFC 2136, acme-dns, hook) issuance, ARI-driven renewal and `replaces`, EAB, profiles, key options, extra names, dry runs, config parsing, rollback, revert, locking, upgrade from an old install and VIB removal.
-- `python3 -m unittest discover -s tests` runs the unit tests for `acme_esxi_helper.py` and `acme_esxi_dns.py`.
+- `python3 -m unittest discover -s tests` runs the unit tests for `acme_esxi_helper.py`, `acme_esxi_dns.py` and the VIB builder.
 
-Both run in CI on every push.
+- `build/build.sh` builds the VIB and offline bundle with only Python (no Docker, no VMware tools); `sudo tests/check-vib.sh` checks the result against VMware's own vibtools. See [build/README.md](build/README.md).
+
+All of these run in CI on every push.
 
 ## Troubleshooting
 
-See the [Wiki](https://github.com/NateTheSage/acme-esxi/wiki) for possible pitfalls and solutions.
+See [docs/troubleshooting.md](docs/troubleshooting.md). More guides: [DNS-01 setup](docs/dns-01.md) (acme-dns, RFC 2136, hook scripts) and [private ACME CAs](docs/private-ca.md). Report security issues as described in [SECURITY.md](SECURITY.md); changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## Credits
+
+- Based on [w2c/letsencrypt-esxi](https://github.com/w2c/letsencrypt-esxi) by Johannes Feichtner (GPLv3).
+- The ACME client is [acme-tiny](https://github.com/diafygi/acme-tiny) by Daniel Roesler (MIT; the license is in `acme_tiny.py`), extended for acme-esxi.
 
 ## License
 

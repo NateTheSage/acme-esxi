@@ -194,11 +194,19 @@ def challenge_handler(directory):
 
         def do_GET(self):
             match = CHALLENGE_PATH.match(self.path)
-            path = os.path.join(directory, match.group(1)) if match else None
-            if not path or not os.path.isfile(path):
-                return self._reply(404, b"not found\n")
-            with open(path, "rb") as f:
-                self._reply(200, f.read(), "application/octet-stream")
+            token = match.group(1) if match else None
+            # Serve only a file that is already in the directory, opened by its
+            # listed name, so the request never builds a path of its own.
+            try:
+                names = [n for n in os.listdir(directory) if n == token] if token else []
+            except OSError:  # directory removed under us
+                names = []
+            path = os.path.join(directory, names[0]) if names else None
+            if path and os.path.isfile(path):
+                with open(path, "rb") as f:
+                    self._reply(200, f.read(), "application/octet-stream")
+            else:
+                self._reply(404, b"not found\n")
 
         do_HEAD = do_GET
 
@@ -224,7 +232,7 @@ def challenge_servers(directory, port):
     try:
         servers.append(_HTTPServer6(("::1", port), handler))
     except (OSError, socket.error):
-        pass
+        pass  # no IPv6 on this host; the IPv4 listener is enough for rhttpproxy
     return servers
 
 

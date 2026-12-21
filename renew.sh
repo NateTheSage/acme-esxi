@@ -1,144 +1,509 @@
 #!/bin/sh
 #
+# acme-esxi: obtain and renew ACME certificates for VMware ESXi.
+#
 # Original script Copyright (c) Johannes Feichtner <johannes@web-wack.at>
-# Modified slightly for acme-esxi
+# Modified for acme-esxi
 #
 # Released under the GNU GPLv3 License.
+#
+# Usage: renew.sh [renew|force-renew|status|revert|selftest|uninstall]
+#   renew        Renew the certificate if it is due (default; run daily by cron)
+#   force-renew  Renew now, regardless of expiry
+#   status       Show the current certificate, renewal decision and last result
+#   revert       Re-install the certificate that was active before the last install
+#   selftest     Check the configuration and prerequisites
+#   uninstall    Remove the cron job and proxy route and restore the original certificate
 
-DOMAIN=$(grep "adv/Misc/HostName" /etc/vmware/esx.conf | awk '{print $3}' | xargs)
+set -eu
+umask 077
+
 LOCALDIR=$(dirname "$(readlink -f "$0")")
 LOCALSCRIPT=$(basename "$0")
+HELPER="$LOCALDIR/acme_esxi_helper.py"
 
-CONFDIR="/etc/acme-esxi"
-ACMEDIR="$LOCALDIR/.well-known/acme-challenge"
+# --- Settings. Override any of these in renew.cfg -----------------------------
+DOMAIN=$(grep "adv/Misc/HostName" /etc/vmware/esx.conf 2>/dev/null | awk '{print $3}' | xargs || true)
 DIRECTORY_URL="https://acme-v02.api.letsencrypt.org/directory"
 # CA bundle used to verify the ACME server's TLS certificate and to recognise
 # certificates issued by this CA. Point it at your private CA's root when not
 # using Let's Encrypt.
 SSL_CERT_FILE="$LOCALDIR/ca-certificates.crt"
-RENEW_DAYS=30
-# Fall back to a self-signed certificate (/sbin/generate-certificates) when
-# issuance fails.
+# Empty: follow the CA's renewal window (ARI), else renew with a third of the
+# lifetime left. A number: renew when the certificate expires within that many days.
+RENEW_DAYS=""
+# If issuance fails and the installed certificate is expired or for another
+# host name, fall back to a self-signed certificate (/sbin/generate-certificates).
 REGENERATE_CERT=true
+# After installing, check that port 443 serves the new certificate; roll back if not.
+VERIFY_SERVED_CERT=true
+VERIFY_TIMEOUT=120
+# Where the account key, certificate backups and last result are kept.
+# Default: the directory holding renew.cfg, else /etc/acme-esxi.
+STATE_DIR=""
+ACCOUNTKEY=""
 
-ACCOUNTKEY="esxi_account.key"
-KEY="esxi.key"
-CSR="esxi.csr"
-CRT="esxi.crt"
 VMWARE_CRT="/etc/vmware/ssl/rui.crt"
 VMWARE_KEY="/etc/vmware/ssl/rui.key"
+ENDPOINTS_CONF="/etc/vmware/rhttpproxy/endpoints.conf"
+CRONTAB="/var/spool/cron/crontabs/root"
+LOCKDIR="/var/run/acme-esxi.lock"
+CHALLENGE_PORT=8120
 
+# Config: $ACME_ESXI_CONFIG, else /etc/acme-esxi/renew.cfg, else the first
+# <datastore>/acme-esxi/renew.cfg. Datastores always survive reboots.
+find_config() {
+  if [ -n "${ACME_ESXI_CONFIG:-}" ]; then
+    echo "$ACME_ESXI_CONFIG"
+    return 0
+  fi
+  for f in /etc/acme-esxi/renew.cfg /vmfs/volumes/*/acme-esxi/renew.cfg; do
+    if [ -r "$f" ]; then
+      echo "$f"
+      return 0
+    fi
+  done
+}
+
+CONFIG_FILE=$(find_config)
 if [ -r "$LOCALDIR/renew.cfg" ]; then
   # shellcheck source=/dev/null
   . "$LOCALDIR/renew.cfg"
 fi
-
-if [ -r "$CONFDIR/renew.cfg" ]; then
+if [ -n "$CONFIG_FILE" ]; then
   # shellcheck source=/dev/null
-  . "$CONFDIR/renew.cfg"
+  . "$CONFIG_FILE"
 fi
 
+if [ -z "$STATE_DIR" ]; then
+  if [ -n "$CONFIG_FILE" ]; then STATE_DIR=$(dirname "$CONFIG_FILE"); else STATE_DIR="/etc/acme-esxi"; fi
+fi
+[ -n "$ACCOUNTKEY" ] || ACCOUNTKEY="$STATE_DIR/account.key"
+BACKUP_DIR="$STATE_DIR/backup"
+LAST_RESULT="$STATE_DIR/last-result"
+CRON_CMD="/bin/sh $LOCALDIR/$LOCALSCRIPT renew"
+export SSL_CERT_FILE
+
+# --- Helpers -------------------------------------------------------------------
 log() {
-   echo "$@"
-   logger -p daemon.info -t "$0" "$@"
+  echo "$@"
+  logger -p daemon.info -t acme-esxi "$@" 2>/dev/null || true
 }
 
 log_error() {
-   echo "$@" >&2
-   logger -p daemon.err -t "$0" "$@"
+  echo "$@" >&2
+  logger -p daemon.err -t acme-esxi "$@" 2>/dev/null || true
 }
 
-reset_ssl() {
-  for s in /etc/init.d/*; do if $s | grep ssl_reset > /dev/null; then $s ssl_reset; fi; done
+die() {
+  log_error "Error: $*"
+  exit 1
 }
 
-log "Starting certificate renewal.";
+WORK=""
+HTTP_PID=""
+HAVE_LOCK=""
+cleanup() {
+  rc=$?
+  if [ -n "$HTTP_PID" ]; then kill "$HTTP_PID" 2>/dev/null || true; fi
+  if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+  if [ -n "$HAVE_LOCK" ]; then rm -rf "$LOCKDIR"; fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
-# Preparation steps
-case "$DOMAIN" in
-  *.*) ;;
+acquire_lock() {
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    pid=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
+    if [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; then
+      log_error "Another acme-esxi run (pid ${pid:-starting}) is in progress."
+      exit 75
+    fi
+    log "Removing stale lock left by pid $pid."
+    rm -rf "$LOCKDIR"
+    mkdir "$LOCKDIR"
+  fi
+  HAVE_LOCK=1
+  echo $$ > "$LOCKDIR/pid"
+}
+
+record_result() {
+  mkdir -p "$STATE_DIR"
+  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*" > "$LAST_RESULT"
+}
+
+check_fqdn() {
+  case "$DOMAIN" in
+    *.*) ;;
+    *) die "Hostname '${DOMAIN}' is not an FQDN." ;;
+  esac
+}
+
+cert_fp() {
+  openssl x509 -noout -fingerprint -sha256 -in "$1" 2>/dev/null | cut -d= -f2
+}
+
+# Is $1 a certificate chain issued by the CA(s) in SSL_CERT_FILE?
+# rui.crt holds the full chain returned by the ACME server, so it also supplies the intermediates.
+is_ours() {
+  [ -r "$1" ] && openssl verify -CAfile "$SSL_CERT_FILE" -untrusted "$1" "$1" > /dev/null 2>&1
+}
+
+has_san() {
+  domain_re=$(echo "$DOMAIN" | sed 's/\./\\./g')
+  openssl x509 -noout -text -in "$1" 2>/dev/null | grep -Eq "DNS:${domain_re}(,|\$| )"
+}
+
+is_expired() {
+  ! openssl x509 -checkend 0 -noout -in "$1" > /dev/null 2>&1
+}
+
+ensure_firewall() {
+  esxcli network firewall ruleset set -e true -r httpClient
+}
+
+# Run daily at a random time per host so hosts don't all hit the CA at once.
+# Replaces any older entry for this script (e.g. the former weekly job).
+ensure_cron() {
+  if grep -qF "$CRON_CMD" "$CRONTAB" 2>/dev/null; then
+    return 0
+  fi
+  slot=$(python -c 'import random; print("%d %d" % (random.randrange(60), random.randrange(24)))')
+  kill -HUP "$(pidof crond)" 2>/dev/null || true
+  remove_cron_entries
+  echo "$slot * * * $CRON_CMD" >> "$CRONTAB"
+  crond
+  log "Scheduled daily renewal check (cron: $slot * * *)."
+}
+
+remove_cron_entries() {
+  [ -e "$CRONTAB" ] || return 0
+  tmp="$CRONTAB.acme-esxi.$$"
+  grep -vF "$LOCALDIR/" "$CRONTAB" > "$tmp" || true
+  cat "$tmp" > "$CRONTAB"
+  rm -f "$tmp"
+}
+
+ensure_endpoint() {
+  if ! grep -q "acme-challenge" "$ENDPOINTS_CONF"; then
+    echo "/.well-known/acme-challenge local $CHALLENGE_PORT redirect allow" >> "$ENDPOINTS_CONF"
+    /etc/init.d/rhttpproxy restart
+  fi
+}
+
+# Make ESXi pick up a new rui.crt/rui.key. Only init scripts that declare an
+# ssl_reset action are called; if none do, restart hostd and rhttpproxy.
+reload_services() {
+  found=""
+  for s in /etc/init.d/*; do
+    [ -f "$s" ] && [ -x "$s" ] || continue
+    if grep -q "ssl_reset" "$s" 2> /dev/null; then
+      found=1
+      "$s" ssl_reset > /dev/null 2>&1 || log_error "Warning: $(basename "$s") ssl_reset failed."
+    fi
+  done
+  if [ -z "$found" ]; then
+    for s in hostd rhttpproxy; do
+      if [ -x "/etc/init.d/$s" ]; then
+        "/etc/init.d/$s" restart > /dev/null 2>&1 || log_error "Warning: $s restart failed."
+      fi
+    done
+  fi
+}
+
+served_fp() {
+  echo | openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" 2>/dev/null \
+    | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true
+}
+
+# Wait until port 443 serves the certificate in $1.
+verify_served() {
+  [ "$VERIFY_SERVED_CERT" = true ] || return 0
+  want=$(cert_fp "$1")
+  waited=0
+  while :; do
+    [ "$(served_fp)" = "$want" ] && return 0
+    [ "$waited" -ge "$VERIFY_TIMEOUT" ] && return 1
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+# Check a freshly issued certificate before it goes anywhere near ESXi.
+validate_cert() {
+  crt=$1
+  key=$2
+  if [ "$(openssl x509 -noout -pubkey -in "$crt" 2>/dev/null)" != "$(openssl pkey -pubout -in "$key" 2>/dev/null)" ]; then
+    log_error "Validation failed: certificate does not match the private key."
+    return 1
+  fi
+  if ! has_san "$crt"; then
+    log_error "Validation failed: certificate is not issued for ${DOMAIN}."
+    return 1
+  fi
+  if ! is_ours "$crt"; then
+    log_error "Validation failed: certificate chain does not verify against ${SSL_CERT_FILE}."
+    return 1
+  fi
+  if is_expired "$crt"; then
+    log_error "Validation failed: certificate is already expired."
+    return 1
+  fi
+}
+
+# Install $1/$2 as rui.crt/rui.key, keeping backups; roll back if ESXi does not serve it.
+install_cert() {
+  new_crt=$1
+  new_key=$2
+  mkdir -p "$BACKUP_DIR" || return 1
+  if [ -e "$VMWARE_CRT" ]; then
+    # The certificate acme-esxi first replaced, restored on uninstall.
+    if [ ! -e "$BACKUP_DIR/original.crt" ] && ! is_ours "$VMWARE_CRT"; then
+      cp "$VMWARE_CRT" "$BACKUP_DIR/original.crt" || return 1
+      cp "$VMWARE_KEY" "$BACKUP_DIR/original.key" || return 1
+    fi
+    cp "$VMWARE_CRT" "$BACKUP_DIR/previous.crt" || return 1
+    cp "$VMWARE_KEY" "$BACKUP_DIR/previous.key" || return 1
+  fi
+  # Write in place to keep the files' existing ownership and permissions.
+  cat "$new_key" > "$VMWARE_KEY" || return 1
+  cat "$new_crt" > "$VMWARE_CRT" || return 1
+  reload_services
+  if verify_served "$new_crt"; then
+    return 0
+  fi
+  log_error "ESXi is not serving the new certificate after ${VERIFY_TIMEOUT}s; rolling back."
+  if [ -e "$BACKUP_DIR/previous.crt" ]; then
+    cat "$BACKUP_DIR/previous.key" > "$VMWARE_KEY"
+    cat "$BACKUP_DIR/previous.crt" > "$VMWARE_CRT"
+    reload_services
+  fi
+  return 1
+}
+
+ensure_account_key() {
+  [ -s "$ACCOUNTKEY" ] && return 0
+  mkdir -p "$(dirname "$ACCOUNTKEY")" || return 1
+  if [ -s "$LOCALDIR/esxi_account.key" ]; then
+    log "Migrating ACME account key to $ACCOUNTKEY."
+    cp "$LOCALDIR/esxi_account.key" "$ACCOUNTKEY" || return 1
+  else
+    log "Creating ACME account key at $ACCOUNTKEY."
+    openssl genrsa -out "$ACCOUNTKEY" 4096 2> /dev/null || return 1
+  fi
+  chmod 0600 "$ACCOUNTKEY"
+}
+
+# Obtain a certificate into $WORK and install it.
+# Called from an "if", where set -e does not apply: every step checks for errors.
+issue_and_install() {
+  WORK="/tmp/acme-esxi.$$"
+  rm -rf "$WORK"
+  mkdir "$WORK" || return 1
+  mkdir -p "$WORK/www/.well-known/acme-challenge" || return 1
+
+  ensure_account_key || return 1
+  openssl genrsa -out "$WORK/domain.key" 4096 2> /dev/null || return 1
+  # Hostname in subjectAltName as well as CN: some ACME CAs only look at SANs.
+  # A generated config (rather than -addext) keeps this working with OpenSSL 1.0.x.
+  printf '[req]\ndistinguished_name=dn\nreq_extensions=ext\nprompt=no\n[dn]\nCN=%s\n[ext]\nsubjectAltName=DNS:%s\n' \
+    "$DOMAIN" "$DOMAIN" > "$WORK/csr.cnf" || return 1
+  openssl req -new -sha256 -key "$WORK/domain.key" -config "$WORK/csr.cnf" -out "$WORK/domain.csr" || return 1
+
+  ensure_endpoint || return 1
+  # Serve only the challenge directory; keys stay outside the web root.
+  (cd "$WORK/www" && exec python -m http.server "$CHALLENGE_PORT") > /dev/null 2>&1 &
+  HTTP_PID=$!
+
+  if ! python "$LOCALDIR/acme_tiny.py" --account-key "$ACCOUNTKEY" --csr "$WORK/domain.csr" \
+      --acme-dir "$WORK/www/.well-known/acme-challenge" --directory-url "$DIRECTORY_URL" > "$WORK/domain.crt"; then
+    log_error "The ACME CA did not issue a certificate."
+    return 1
+  fi
+  kill "$HTTP_PID" 2>/dev/null || true
+  HTTP_PID=""
+
+  validate_cert "$WORK/domain.crt" "$WORK/domain.key" || return 1
+  install_cert "$WORK/domain.crt" "$WORK/domain.key" || return 1
+}
+
+# Print "renew<TAB>reason" or "wait<TAB>reason" for the installed certificate.
+renewal_decision() {
+  if [ ! -e "$VMWARE_CRT" ]; then
+    printf 'renew\tno certificate installed\n'
+  elif ! has_san "$VMWARE_CRT"; then
+    printf 'renew\tinstalled certificate is not for %s\n' "$DOMAIN"
+  elif ! is_ours "$VMWARE_CRT"; then
+    printf 'renew\tinstalled certificate was not issued by the configured ACME CA\n'
+  elif [ -n "$RENEW_DAYS" ]; then
+    python "$HELPER" decide --cert "$VMWARE_CRT" --directory-url "$DIRECTORY_URL" --renew-days "$RENEW_DAYS"
+  else
+    python "$HELPER" decide --cert "$VMWARE_CRT" --directory-url "$DIRECTORY_URL"
+  fi
+}
+
+# --- Commands ------------------------------------------------------------------
+cmd_renew() {
+  force=$1
+  check_fqdn
+  acquire_lock
+  ensure_cron
+  ensure_firewall
+
+  if [ "$force" = 1 ]; then
+    log "Forced renewal requested."
+  else
+    decision=$(renewal_decision) || die "Could not decide whether to renew."
+    reason=$(printf '%s' "$decision" | cut -f2-)
+    case "$decision" in
+      renew*) log "Renewing: $reason" ;;
+      *)
+        log "Not renewing: $reason"
+        record_result "ok: certificate valid ($reason)"
+        return 0
+        ;;
+    esac
+  fi
+
+  if issue_and_install; then
+    log "Success: obtained and installed a certificate valid until $(openssl x509 -enddate -noout -in "$VMWARE_CRT" | cut -d= -f2-)."
+    record_result "ok: certificate renewed"
+    return 0
+  fi
+
+  record_result "failed: no certificate installed (see syslog)"
+  if [ "$REGENERATE_CERT" = true ] && { [ ! -e "$VMWARE_CRT" ] || is_expired "$VMWARE_CRT" || ! has_san "$VMWARE_CRT"; }; then
+    log_error "Error: no usable certificate. Generating a self-signed certificate."
+    /sbin/generate-certificates
+    reload_services
+  else
+    log_error "Error: renewal failed. Keeping the existing certificate."
+  fi
+  exit 1
+}
+
+cmd_revert() {
+  acquire_lock
+  [ -e "$BACKUP_DIR/previous.crt" ] || die "No previous certificate in $BACKUP_DIR."
+  cp "$VMWARE_CRT" "$BACKUP_DIR/revert.crt"
+  cp "$VMWARE_KEY" "$BACKUP_DIR/revert.key"
+  cat "$BACKUP_DIR/previous.key" > "$VMWARE_KEY"
+  cat "$BACKUP_DIR/previous.crt" > "$VMWARE_CRT"
+  mv "$BACKUP_DIR/revert.crt" "$BACKUP_DIR/previous.crt"
+  mv "$BACKUP_DIR/revert.key" "$BACKUP_DIR/previous.key"
+  reload_services
+  verify_served "$VMWARE_CRT" || die "ESXi is not serving the reverted certificate."
+  log "Reverted to the previous certificate (valid until $(openssl x509 -enddate -noout -in "$VMWARE_CRT" | cut -d= -f2-))."
+  record_result "ok: reverted to previous certificate"
+}
+
+cmd_uninstall() {
+  acquire_lock
+  kill -HUP "$(pidof crond)" 2>/dev/null || true
+  remove_cron_entries
+  crond 2>/dev/null || true
+  if grep -q "acme-challenge" "$ENDPOINTS_CONF" 2>/dev/null; then
+    tmp="$ENDPOINTS_CONF.acme-esxi.$$"
+    grep -v "acme-challenge" "$ENDPOINTS_CONF" > "$tmp" || true
+    cat "$tmp" > "$ENDPOINTS_CONF"
+    rm -f "$tmp"
+    /etc/init.d/rhttpproxy restart || true
+  fi
+  if is_ours "$VMWARE_CRT"; then
+    if [ -e "$BACKUP_DIR/original.crt" ]; then
+      log "Restoring the certificate that was installed before acme-esxi."
+      cat "$BACKUP_DIR/original.key" > "$VMWARE_KEY"
+      cat "$BACKUP_DIR/original.crt" > "$VMWARE_CRT"
+    else
+      log "No original certificate backed up; generating a self-signed certificate."
+      /sbin/generate-certificates
+    fi
+    reload_services
+  fi
+  log "acme-esxi removed. Account key and backups are kept in $STATE_DIR."
+}
+
+cmd_status() {
+  echo "Host name:       ${DOMAIN:-<not set>}"
+  echo "Config file:     ${CONFIG_FILE:-<none, using defaults>}"
+  case "$STATE_DIR" in
+    /vmfs/volumes/*) persist="on a datastore" ;;
+    *) persist="not on a datastore: may not survive a reboot" ;;
+  esac
+  echo "State directory: $STATE_DIR ($persist)"
+  echo "ACME directory:  $DIRECTORY_URL"
+  if [ -e "$VMWARE_CRT" ]; then
+    echo "Certificate:     $(openssl x509 -noout -issuer -in "$VMWARE_CRT" | sed 's/^issuer= *//')"
+    echo "Expires:         $(openssl x509 -noout -enddate -in "$VMWARE_CRT" | cut -d= -f2-)"
+    if is_ours "$VMWARE_CRT"; then echo "Issued by CA:    yes"; else echo "Issued by CA:    no"; fi
+  else
+    echo "Certificate:     <none>"
+  fi
+  if decision=$(renewal_decision 2>&1); then
+    echo "Next action:     $(printf '%s' "$decision" | cut -f1): $(printf '%s' "$decision" | cut -f2-)"
+  else
+    echo "Next action:     unknown ($decision)"
+  fi
+  sched=$(grep -F "$CRON_CMD" "$CRONTAB" 2>/dev/null | awk '{print $1, $2, $3, $4, $5}' || true)
+  echo "Schedule:        ${sched:-<not scheduled>}"
+  echo "Last result:     $(cat "$LAST_RESULT" 2>/dev/null || echo '<never run>')"
+}
+
+cmd_selftest() {
+  failures=0
+  ok() { echo "PASS  $*"; }
+  warn() { echo "WARN  $*"; }
+  bad() { echo "FAIL  $*"; failures=$((failures + 1)); }
+
+  case "$DOMAIN" in *.*) ok "host name ${DOMAIN} is an FQDN" ;; *) bad "host name '${DOMAIN}' is not an FQDN" ;; esac
+  for tool in python openssl; do
+    if command -v "$tool" > /dev/null 2>&1; then ok "$tool is available"; else bad "$tool not found"; fi
+  done
+  if [ -f "$HELPER" ] && [ -f "$LOCALDIR/acme_tiny.py" ]; then ok "helper scripts present"; else bad "helper scripts missing from $LOCALDIR"; fi
+  if grep -q "BEGIN CERTIFICATE" "$SSL_CERT_FILE" 2>/dev/null; then
+    ok "CA bundle $SSL_CERT_FILE"
+  else
+    bad "CA bundle $SSL_CERT_FILE is missing or has no certificates"
+  fi
+  if [ -n "$CONFIG_FILE" ]; then
+    # shellcheck disable=SC2012 # BusyBox has no portable stat/find -printf
+    perms=$(ls -ln "$CONFIG_FILE" | awk '{print $1, $3}')
+    case "$perms" in
+      ?????w????\ *|????????w?\ *) warn "config $CONFIG_FILE is group/world-writable ($perms)" ;;
+      *\ 0) ok "config $CONFIG_FILE" ;;
+      *) warn "config $CONFIG_FILE is not owned by root ($perms)" ;;
+    esac
+  else
+    ok "no config file; using defaults"
+  fi
+  if mkdir -p "$STATE_DIR" 2>/dev/null && [ -w "$STATE_DIR" ]; then
+    case "$STATE_DIR" in
+      /vmfs/volumes/*) ok "state directory $STATE_DIR is on a datastore" ;;
+      *) warn "state directory $STATE_DIR may not survive a reboot; consider <datastore>/acme-esxi/renew.cfg" ;;
+    esac
+  else
+    bad "state directory $STATE_DIR is not writable"
+  fi
+  if out=$(python "$HELPER" directory --directory-url "$DIRECTORY_URL" 2>&1); then
+    ok "ACME directory $DIRECTORY_URL is reachable"
+  else
+    bad "ACME directory $DIRECTORY_URL: $out (is the httpClient firewall ruleset enabled?)"
+  fi
+  if grep -qF "$CRON_CMD" "$CRONTAB" 2>/dev/null; then ok "daily renewal is scheduled"; else warn "renewal is not scheduled yet (added on the next run)"; fi
+  [ "$failures" -eq 0 ]
+}
+
+case "${1:-renew}" in
+  renew) cmd_renew 0 ;;
+  force-renew) cmd_renew 1 ;;
+  status) cmd_status ;;
+  revert) cmd_revert ;;
+  selftest) cmd_selftest ;;
+  uninstall) cmd_uninstall ;;
+  -h|--help|help) sed -n '10,16p' "$0" ;;
   *)
-    log_error "Error: Hostname ${DOMAIN} is no FQDN."
-    exit 1
+    echo "Usage: $LOCALSCRIPT [renew|force-renew|status|revert|selftest|uninstall]" >&2
+    exit 2
     ;;
 esac
-
-# Add a cronjob for auto renewal. The script is run once a week on Sunday at 00:00
-if ! grep -q "$LOCALDIR/$LOCALSCRIPT" /var/spool/cron/crontabs/root; then
-  kill -sighup "$(pidof crond)" 2>/dev/null
-  echo "0    0    *   *   0   /bin/sh $LOCALDIR/$LOCALSCRIPT" >> /var/spool/cron/crontabs/root
-  crond
-fi
-
-# Check issuer and expiration date of existing cert
-if [ -e "$VMWARE_CRT" ]; then
-  # If the cert is issued for a different hostname, request a new one
-  SAN=$(openssl x509 -in "$VMWARE_CRT" -text -noout | grep DNS: | sed 's/DNS://g' | xargs)
-  if [ "$SAN" != "$DOMAIN" ] ; then
-    log "Existing cert issued for ${SAN} but current domain name is ${DOMAIN}. Requesting a new one!"
-  # If the cert chains up to the configured CA bundle, check its expiration date, otherwise request a new one.
-  # rui.crt holds the full chain as returned by the ACME server, so it also supplies the intermediates.
-  elif openssl verify -CAfile "$SSL_CERT_FILE" -untrusted "$VMWARE_CRT" "$VMWARE_CRT" > /dev/null 2>&1; then
-    CERT_VALID=$(openssl x509 -enddate -noout -in "$VMWARE_CRT" | cut -d= -f2-)
-    log "Existing ACME cert valid until: ${CERT_VALID}"
-    if openssl x509 -checkend $((RENEW_DAYS * 86400)) -noout -in "$VMWARE_CRT" > /dev/null; then
-      log "=> Longer than ${RENEW_DAYS} days. Aborting."
-      exit 0
-    else
-      log "=> Less than ${RENEW_DAYS} days. Renewing!"
-    fi
-  else
-    log "Existing cert for ${DOMAIN} not issued by the configured ACME CA. Requesting a new one!"
-  fi
-fi
-
-cd "$LOCALDIR" || exit 1
-mkdir -p "$ACMEDIR"
-
-# Route /.well-known/acme-challenge to port 8120
-if ! grep -q "acme-challenge" /etc/vmware/rhttpproxy/endpoints.conf; then
-  echo "/.well-known/acme-challenge local 8120 redirect allow" >> /etc/vmware/rhttpproxy/endpoints.conf
-  /etc/init.d/rhttpproxy restart
-fi
-
-# Cert Request
-[ ! -r "$ACCOUNTKEY" ] && openssl genrsa 4096 > "$ACCOUNTKEY"
-
-openssl genrsa -out "$KEY" 4096
-# Put the hostname in subjectAltName as well as CN: some ACME CAs only look at SANs.
-# A generated config (rather than -addext) keeps this working with OpenSSL 1.0.x.
-printf '[req]\ndistinguished_name=dn\nreq_extensions=ext\nprompt=no\n[dn]\nCN=%s\n[ext]\nsubjectAltName=DNS:%s\n' \
-  "$DOMAIN" "$DOMAIN" > csr.cnf
-openssl req -new -sha256 -key "$KEY" -config csr.cnf > "$CSR"
-chmod 0400 "$ACCOUNTKEY" "$KEY"
-
-# Start HTTP server on port 8120 for HTTP validation
-esxcli network firewall ruleset set -e true -r httpClient
-python -m "http.server" 8120 &
-HTTP_SERVER_PID=$!
-
-# Retrieve the certificate
-export SSL_CERT_FILE
-CERT=$(python ./acme_tiny.py --account-key "$ACCOUNTKEY" --csr "$CSR" --acme-dir "$ACMEDIR" --directory-url "$DIRECTORY_URL")
-
-kill -9 "$HTTP_SERVER_PID"
-
-# If an error occurred during certificate issuance, $CERT will be empty
-if [ -n "$CERT" ] ; then
-  echo "$CERT" > "$CRT"
-  # Provide the certificate to ESXi
-  cp -p "$LOCALDIR/$KEY" "$VMWARE_KEY"
-  cp -p "$LOCALDIR/$CRT" "$VMWARE_CRT"
-  log "Success: Obtained and installed a certificate from the ACME CA."
-  reset_ssl
-  exit 0
-fi
-
-if [ "$REGENERATE_CERT" = true ]; then
-  log_error "Error: No cert obtained from the ACME CA. Generating a self-signed certificate."
-  /sbin/generate-certificates
-  reset_ssl
-else
-  log_error "Error: No cert obtained from the ACME CA. Keeping the existing certificate."
-fi
-exit 1

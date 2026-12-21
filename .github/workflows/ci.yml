@@ -32,6 +32,12 @@ jobs:
           shellcheck -s sh renew.sh acme-esxi
           shellcheck build/create_vib.sh build/build.sh tests/e2e-pebble.sh
 
+      - name: Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Python compatibility (ESXi's bundled Python 3.5+)
+        run: pipx run vermin --no-tips --violations -t=3.5- acme_esxi_helper.py
+
   e2e:
     name: End-to-end (Pebble)
     runs-on: ubuntu-latest

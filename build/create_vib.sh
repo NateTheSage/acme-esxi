@@ -76,7 +76,7 @@ mkdir -p ${BIN_DIR} ${INIT_DIR}
 
 # Copy files to the corresponding locations. Only the runtime files are
 # packaged; keep this list in sync with what renew.sh needs.
-for f in renew.sh acme_tiny.py ca-certificates.crt; do
+for f in renew.sh acme_tiny.py acme_esxi_helper.py ca-certificates.crt; do
   cp "../${f}" "${BIN_DIR}/" || exit 1
 done
 cp ../acme-esxi "${INIT_DIR}/" || exit 1

@@ -1,5 +1,27 @@
 #!/usr/bin/env python3
-# Copyright Daniel Roesler, under MIT license, see LICENSE at github.com/diafygi/acme-tiny
+# acme-tiny: https://github.com/diafygi/acme-tiny
+#
+# The MIT License (MIT)
+#
+# Copyright (c) 2015 Daniel Roesler
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 #
 # Vendored from acme-tiny 5.0.1 (commit 1858f68, 2021-09-11), plus the upstream
 # fixes from fdb36b2/e6f0933 (accounts without "contact") and f0a2fbc (OpenSSL
@@ -11,7 +33,7 @@
 #   - TLS verified against $SSL_CERT_FILE only, TLS 1.2+, https:// directory URLs only
 #   - Secrets redacted from all output
 # Secrets (EAB HMAC key, DNS credentials) are read from the environment, never argv.
-import argparse, subprocess, json, os, sys, base64, binascii, time, hashlib, hmac, re, copy, textwrap, logging, ssl
+import argparse, subprocess, json, os, sys, base64, binascii, time, hashlib, hmac, re, textwrap, logging, ssl
 try:
     from urllib.request import urlopen, Request # Python 3
 except ImportError: # pragma: no cover
@@ -21,15 +43,24 @@ DEFAULT_CA = "https://acme-v02.api.letsencrypt.org" # DEPRECATED! USE DEFAULT_DI
 DEFAULT_DIRECTORY_URL = "https://acme-v02.api.letsencrypt.org/directory"
 HTTP_TIMEOUT = 60
 
-SECRET_SETTINGS = ("EAB_HMAC_KEY", "ACMEDNS_PASSWORD", "RFC2136_TSIG_SECRET")
+REDACTED_SETTINGS = ("EAB_HMAC_KEY", "ACMEDNS_PASSWORD", "RFC2136_TSIG_SECRET")
 
 def redact(text, env=None):
     """Replace the values of secret settings in text."""
     env = os.environ if env is None else env
-    for name in SECRET_SETTINGS:
+    for name in REDACTED_SETTINGS:
         value = env.get(name) or ""
-        if len(value) >= 4:
-            text = text.replace(value, "[redacted {0}]".format(name))
+        if len(value) < 4:  # too short to tell apart from ordinary text
+            continue
+        # Copy the text around each match; the secret itself never reaches the output.
+        marker, parts, start = "[redacted {0}]".format(name), [], 0
+        index = text.find(value)
+        while index >= 0:
+            parts.extend((text[start:index], marker))
+            start = index + len(value)
+            index = text.find(value, start)
+        parts.append(text[start:])
+        text = "".join(parts)
     return text
 
 class RedactingFilter(logging.Filter):

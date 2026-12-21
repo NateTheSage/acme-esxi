@@ -94,6 +94,7 @@ Done on branch `phase-1`. Covered by `tests/e2e-pebble.sh` (56 checks against Pe
 7. Is `httpClient` disabled by default, and does `esxcli network firewall ruleset list -r httpClient` print the `Name Enabled` table that `renew.sh` reads?
 8. How long does the host client drop out when `rhttpproxy` restarts to add and remove the HTTP-01 route?
 9. Does the host client keep working with an EC key (`KEY_TYPE=ec-p256`)?
+10. Do the VIB and the offline bundle from `build/build_vib.py` install (`esxcli software vib install -v` and `-d`) and remove cleanly, with ESXi accepting their checksums?
 
 ---
 
@@ -197,6 +198,21 @@ Done on branch `phase-3`. `tests/e2e-pebble.sh` now has 113 checks, including a 
    - Correct the copyright and credit lines (Johannes Feichtner/w2c, acme-tiny's MIT license).
    - Add `SECURITY.md` explaining how to report issues.
    - Fix `.gitignore`.
+
+### Phase 4 status
+
+Done on branch `phase-4`, plus a final security audit. `tests/e2e-pebble.sh` has 115 checks, unit tests 49, and `tests/check-vib.sh` 10.
+
+| # | Status |
+|---|--------|
+| 4.1 | ✅ `build/build_vib.py` writes the VIB (ar archive, `descriptor.xml`, vmtar payload) and the offline bundle with Python's standard library only, on any Linux runner. The descriptor carries the `sha-256` checksum over the uncompressed payload that ESXi 8 requires and `vibauthor` never wrote, which probably made the old builds fail to install on 8.x. Builds are reproducible (`SOURCE_DATE_EPOCH`, sorted entries, fixed timestamps): CI builds twice and compares. `tests/check-vib.sh` checks the result against VMware's own vibtools from the `vibauthor` image, run in a chroot without Docker: same file list, modes and contents as a `vibauthor` build, `vmtar` reads the payload, checksums recompute, `esximage` parses the VIB and the bundle. Tagged releases carry GitHub build-provenance attestations next to `SHA256SUMS`. **[verify]** install of the bundle on 7.0 U3 and 8.0 U3 (checklist item 10). |
+| 4.1a | ⏸ Deferred: a firewall ruleset shipped in a VIB needs a real host to check that it loads and survives a reboot. `httpClient` stays, opened and closed per run (3.3). |
+| 4.2 | ✅ GitHub Actions, every action pinned to a commit SHA and kept current by Dependabot: shellcheck and `busybox ash -n`, Python unit tests, the Pebble/BIND/acme-dns e2e suite, VIB build plus `check-vib.sh` on every push, and a release job on tags. Read-only token by default; only the release job can write. `.gitlab-ci.yml` removed. |
+| 4.3 | ☐ Manual, per release: run the real-host checklist under Phase 1 on 7.0 U3 and 8.0 U3, once per validation mode (HTTP-01, RFC 2136, acme-dns, hook), and add upgrade from the previous release and a reboot between renewals. Needs the owner's hosts. |
+| 4.4 | ✅ README install/configure/verify/uninstall, `docs/dns-01.md`, `docs/private-ca.md`, `docs/troubleshooting.md`, `SECURITY.md`, `CHANGELOG.md`. |
+| 4.5 | ✅ `.gitlab-ci.yml`, `build/Dockerfile` and `build/create_vib.sh` removed; credits corrected (Johannes Feichtner / w2c for the original scripts, the full acme-tiny MIT notice in `acme_tiny.py`); `.gitignore` fixed. |
+
+**Final security audit.** CodeQL (`python` and `actions`, default and security-and-quality suites) is clean. Fixed: the challenge server now opens only a file it found by listing its directory, never a path built from the request; secret redaction no longer passes the secret value into its output; an unused import, an unexplained `except: pass` and a mixed-return handler; an unpinned release action. Found by hand: `EXTRA_SANS` was not validated, so a `*` could expand against files and a `,IP:…` could add entries to the CSR. Names are now checked (letters, digits, `-`, `.`), globbing is off while splitting them, and `selftest` reports a bad name. The builder also rejects a version that is not `X.Y.Z`, since it goes into file names.
 
 ---
 

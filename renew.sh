@@ -2,7 +2,7 @@
 #
 # acme-esxi: obtain and renew ACME certificates for VMware ESXi.
 #
-# Original script Copyright (c) Johannes Feichtner <johannes@web-wack.at>
+# Originally from w2c/letsencrypt-esxi, Copyright (c) Johannes Feichtner <johannes@web-wack.at>
 # Modified for acme-esxi
 #
 # Released under the GNU GPLv3 License.
@@ -240,6 +240,17 @@ check_fqdn() {
     *.*) ;;
     *) die "Hostname '${DOMAIN}' is not an FQDN." ;;
   esac
+  bad_name=$(invalid_name) || die "Invalid host name '${bad_name}' in DOMAIN or EXTRA_SANS: use letters, digits, '-' and '.' only."
+}
+
+# Print the first name that is not a plain DNS host name and fail; succeed if all are.
+# Keeps wildcards and other shell or openssl syntax out of the CSR and the checks below.
+invalid_name() {
+  for n in $(cert_names); do
+    case "$n" in
+      *[!A-Za-z0-9.-]*|.*|*.|*..*|-*) echo "$n"; return 1 ;;
+    esac
+  done
 }
 
 cert_fp() {
@@ -261,7 +272,9 @@ has_san() {
 # All names the certificate must carry: the host name plus EXTRA_SANS.
 cert_names() {
   echo "$DOMAIN"
+  set -f  # split EXTRA_SANS on spaces, but never expand a '*' in it against files
   for n in $EXTRA_SANS; do [ "$n" = "$DOMAIN" ] || echo "$n"; done
+  set +f
 }
 
 has_all_names() {
@@ -707,6 +720,7 @@ cmd_selftest() {
   bad() { echo "FAIL  $*"; failures=$((failures + 1)); }
 
   case "$DOMAIN" in *.*) ok "host name ${DOMAIN} is an FQDN" ;; *) bad "host name '${DOMAIN}' is not an FQDN" ;; esac
+  if bad_name=$(invalid_name); then ok "all certificate names are valid host names"; else bad "invalid host name '${bad_name}' in DOMAIN or EXTRA_SANS"; fi
   for tool in python openssl; do
     if command -v "$tool" > /dev/null 2>&1; then ok "$tool is available"; else bad "$tool not found"; fi
   done

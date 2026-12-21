@@ -1,82 +1,35 @@
-# Build acme-esxi VIB & Offline Bundle
-
-The `build.sh` bash script includes the commands needed to generate the VIB and Offline Bundle files. It relies on the [lamw/vibauthor](https://hub.docker.com/r/lamw/vibauthor/) Docker container and uses the files in this repository.
-
-After copying all files to the container, `create_vib.sh` runs in the container to actually build the ESXi bundle.
-
-Here is a sample output of the script:
+# Building the acme-esxi VIB
 
 ```bash
-/bin/bash ./build.sh
-
-Untagged: acme-esxi:latest
-Deleted: sha256:3009ff3662db9c3b60157bc0fff1a0c936ec6e301103c5efc50eca113c744b5f
-Deleted: sha256:daff819de772ed33d7de07701d8235453872365586a49c503f5194555424cda1
-Deleted: sha256:e0f946d4136a08d7d87bbce58af17226b019cbd97f3fec018861f155ded84257
-Sending build context to Docker daemon  1.261MB
-Step 1/4 : FROM lamw/vibauthor
- ---> a673ffe4ba43
-Step 2/4 : COPY . acme-esxi
- ---> 6197d7c06029
-Step 3/4 : RUN /bin/bash acme-esxi/build/create_vib.sh
- ---> Running in 3f6f149cfed4
-WARNING: extensibility rules check failed, but was ignored because of --force.
-VIB (natethesage_bootbank_acme-esxi_1.0.0-0.0.0) failed a check of extensibility rules for acceptance level 'community': [u'(line 23: col 0) Element vib failed to validate content'].
-Successfully created acme-esxi.vib.
-Successfully created acme-esxi-offline-bundle.zip.
-**** Info for VIB: acme-esxi.vib ****
-VIB Format:             2.0.0
-VIB ID:                 natethesage_bootbank_acme-esxi_1.0.0-0.0.0
-VIB Type:               bootbank
-Name:                   acme-esxi
-Version:                1.0.0-0.0.0
-Vendor:                 natethesage
-Summary:                ACME and Let's Encrypt for ESXi
-Description:            ACME and Let's Encrypt for ESXi
-Creation Date:          2022-05-29 15:03:02+00:00
-Provides:
-        acme-esxi = 1.0.0-0.0.0
-Depends:
-Conflicts:
-Replaces:
-        acme-esxi << 1.0.0-0.0.0
-Software Tags:          []
-MaintenanceMode:        remove/update: False, installation: False
-Signed:                 False
-AcceptanceLevel:        community
-LiveInstallAllowed:     True
-LiveRemoveAllowed:      True
-CimomRestart:           False
-StatelessReady:         True
-Overlay:                False
-Payloads:
-  Name            Type        Boot Size        Checksums
-  payload1        vgz         0    26555       sha-256 5df898d1217a9167e2e9f7d8e8d2e2a21bcd1acad0f7b74fa9d793c85e728bf3
-                                               sha-1 76834e1ea72f6e306d10a411eccc777faa2e8ddf
-Removing intermediate container 3f6f149cfed4
- ---> f2f14c706557
-Step 4/4 : CMD ["/bin/bash"]
- ---> Running in fc567d964e69
-Removing intermediate container fc567d964e69
- ---> 5c3b069e2f7a
-Successfully built 5c3b069e2f7a
-Successfully tagged acme-esxi:latest
+build/build.sh            # or: python3 build/build_vib.py [--version X.Y.Z] [--out DIR]
 ```
 
-Upon success, there should be a new directory named `artifacts` which contains the resulting VIB and Offline Bundle files.
+This writes `artifacts/acme-esxi.vib` and `artifacts/acme-esxi-offline-bundle.zip` and prints their SHA-256. It needs only git and Python 3.6+: no Docker and no VMware tools.
 
-```bash
-ls -l ../artifacts
+- **Version:** the latest `X.Y.Z` git tag, else `0.0.1`, unless `--version` is given. The VIB version is `X.Y.Z-0.0.0`.
+- **Contents:** exactly the files listed in `FILES` in `build_vib.py`, installed to `/opt/acme-esxi` and `/etc/init.d/acme-esxi`.
+- **Reproducible:** every timestamp comes from `SOURCE_DATE_EPOCH` (default: the last commit's time), and entries are written in a fixed order, so the same commit always gives byte-identical files.
+- **Unsigned, `community` acceptance level.** See "Security" in the main README.
 
--rw-r--r-- 1 root root 30K May 29 15:04 acme-esxi-offline-bundle.zip
--rw-r--r-- 1 root root 28K May 29 15:04 acme-esxi.vib
-```
+## Format
 
-## Possible Pitfalls
+`build_vib.py` writes the layout VMware's `vibauthor` produces:
 
-As the [lamw/vibauthor](https://hub.docker.com/r/lamw/vibauthor/) container builds on CentOS 6, Docker requires a specific `vsyscall` setting to be set in the kernel of the host system that might no longer be the case if a more recent Linux kernel is used. E.g., on a recent version of Debian, running the container will result in a SegFault due to [bug 852620](https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=852620). If you encounter this problem, it can be [fixed](https://salsa.debian.org/kernel-team/linux/commit/74f87b226a1267b837d98a5d46824f9b5629962e) by setting `vsyscall=emulate`:
+| Part | Content |
+|------|---------|
+| VIB | `ar` archive with `descriptor.xml`, an empty `sig.pkcs7` (unsigned) and `payload1` |
+| `payload1` | type `vgz`: gzip of a *vmtar* stream (tar headers marked `visor`, all headers first, then the 512-byte-aligned file contents, each header holding its file's offset at byte 496) |
+| `descriptor.xml` | metadata, the file list, and payload checksums: sha-256 of the stored payload, plus sha-256 and sha-1 of the uncompressed payload. ESXi 8 requires the sha-256 one, which `vibauthor` never wrote |
+| offline bundle | depot zip: `index.xml`, `vendor-index.xml`, `metadata.zip` (bulletin and VIB metadata) and `vib20/acme-esxi/<vib id>.vib` |
 
-```bash
-GRUB_CMDLINE_LINUX_DEFAULT="quiet vsyscall=emulate"
-```
-I can confirm adding the above line to Debian Bullseye makes the build process work, and it appears anything past Stretch needs this set. YMMV depending on your favorite Linux flavor.
+## Checking the output
+
+`sudo tests/check-vib.sh` (run in CI on every push) checks a build against VMware's own vibtools 6.0, taken from the `lamw/vibauthor` image and run in a chroot (no Docker daemon needed):
+
+- VMware's `vmtar` reads the payload back to the same files, modes and owners as `vibauthor`'s own build of the same files;
+- esximage parses the VIB and loads the offline bundle;
+- every checksum in `descriptor.xml` is correct;
+- the descriptor passes VMware's community extensibility rules;
+- two builds are byte-identical.
+
+What it can't check is ESXi 7.0 U3 / 8.0 U3 itself: installing on a real host is on the release checklist in [ROADMAP.md](../ROADMAP.md).

@@ -1,15 +1,6 @@
-#!/bin/bash
+#!/bin/sh
 #
-# Original script Copyright (c) Johannes Feichtner <johannes@web-wack.at>
-#
-# Script to build acme-esxi VIB using VIB Author
+# Build the acme-esxi VIB and offline bundle into artifacts/.
+# Needs only git and Python 3.6+; see build/README.md.
 
-LOCALDIR=$(dirname "$(readlink -f "$0")")
-cd "${LOCALDIR}/.." || exit
-
-docker rmi -f acme-esxi 2> /dev/null
-rm -rf artifacts
-docker build -t acme-esxi -f build/Dockerfile .
-docker run -i -v "${PWD}"/artifacts:/artifacts acme-esxi sh << COMMANDS
-cp acme-esxi/build/acme-esxi* /artifacts
-COMMANDS
+exec python3 "$(dirname "$0")/build_vib.py" "$@"

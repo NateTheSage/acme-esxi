@@ -1,0 +1,61 @@
+name: Host test report
+description: Results from trying a release on a real ESXi host, whether it worked or not.
+labels: [host test]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports from real hosts are what moves acme-esxi to 1.0, so working results are as useful as failures. If something broke, a [bug report](https://github.com/NateTheSage/acme-esxi/issues/new?template=bug_report.yml) with logs helps most; link it here. Look over what you paste and remove host names or addresses you'd rather not post.
+  - type: input
+    id: version
+    attributes:
+      label: acme-esxi version
+      placeholder: 0.9.0-0.0.0
+    validations:
+      required: true
+  - type: input
+    id: esxi
+    attributes:
+      label: ESXi version and build
+      description: "From `vmware -vl`. Say if it's a nested VM."
+      placeholder: VMware ESXi 7.0.3 build-24411414, Update 3 (nested)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installed from
+      multiple: true
+      options:
+        - acme-esxi.vib (esxcli software vib install -v)
+        - Offline bundle (esxcli software vib install -d)
+        - Host client (web UI)
+    validations:
+      required: true
+  - type: checkboxes
+    id: modes
+    attributes:
+      label: Validation modes tried
+      options:
+        - label: HTTP-01
+        - label: DNS-01 with RFC 2136
+        - label: DNS-01 with acme-dns
+        - label: DNS-01 with a hook script
+  - type: checkboxes
+    id: results
+    attributes:
+      label: What worked
+      description: Tick what you tried and saw work. Say what failed below.
+      options:
+        - label: The VIB or bundle installed, and ESXi accepted its checksums
+        - label: "`selftest` passed"
+        - label: The first certificate was issued and the host client serves it
+        - label: Two renewals (`renew.sh force-renew` twice) worked
+        - label: The config and certificate survived a reboot, and renewal still runs from cron
+        - label: Upgrading from an earlier acme-esxi worked
+        - label: "`esxcli software vib remove -n acme-esxi` removed it cleanly"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: What failed, anything surprising, and answers to any of the real-host checklist questions in ROADMAP.md you checked (e.g. whether `/etc/acme-esxi` survives a reboot, how long the host client drops out on an HTTP-01 renewal).

@@ -1,0 +1,86 @@
+name: Bug report
+description: acme-esxi failed to install, issue, renew or remove a certificate, or did something unexpected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Secrets from `renew.cfg` (`EAB_HMAC_KEY`, `ACMEDNS_PASSWORD`, `RFC2136_TSIG_SECRET`) are redacted from acme-esxi's output, but **look over what you paste**: remove host names, IP addresses or anything else you'd rather not post. Security problems go to the private report instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: acme-esxi version
+      description: "From `esxcli software vib list | grep acme-esxi`."
+      placeholder: 0.9.0-0.0.0
+    validations:
+      required: true
+  - type: input
+    id: esxi
+    attributes:
+      label: ESXi version and build
+      description: "From `vmware -vl`."
+      placeholder: VMware ESXi 8.0.3 build-24414501, Update 3
+    validations:
+      required: true
+  - type: dropdown
+    id: step
+    attributes:
+      label: What failed
+      options:
+        - Installing or upgrading the VIB / offline bundle
+        - Getting the first certificate
+        - Renewing
+        - After a reboot
+        - Removing
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Validation mode
+      options:
+        - HTTP-01
+        - DNS-01 with RFC 2136
+        - DNS-01 with acme-dns
+        - DNS-01 with a hook script
+        - Not relevant (install/remove problem)
+    validations:
+      required: true
+  - type: dropdown
+    id: ca
+    attributes:
+      label: Certificate authority
+      options:
+        - Let's Encrypt
+        - Let's Encrypt staging
+        - Another public ACME CA
+        - A private ACME CA (step-ca, etc.)
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: selftest
+    attributes:
+      label: "Output of `/opt/acme-esxi/renew.sh selftest`"
+      render: shell
+  - type: textarea
+    id: status
+    attributes:
+      label: "Output of `/opt/acme-esxi/renew.sh status`"
+      render: shell
+  - type: textarea
+    id: syslog
+    attributes:
+      label: Log lines
+      description: "`grep acme-esxi /var/log/syslog.log | tail -n 100`. For install or remove problems, the matching lines from `/var/log/esxupdate.log` (or the newest `esxupdate` / `lifecycle` log under `/var/log` on 8.x)."
+      render: shell
+  - type: textarea
+    id: config
+    attributes:
+      label: Your renew.cfg, without secrets
+      description: Only the settings you changed. Leave out the values of EAB_HMAC_KEY, ACMEDNS_PASSWORD and RFC2136_TSIG_SECRET.
+      render: shell

@@ -28,6 +28,7 @@ A rework of the whole tool. Earlier builds re-issued a certificate on every run,
 ### Fixed
 - `renew.sh` syntax error and an inverted check that re-issued a certificate on every run.
 - The CSR had no subjectAltName, which current CAs reject.
+- Renewals could fail with `argument --replaces: expected one argument` when the certificate's ARI CertID started with `-`; option values are now passed as `--option=value`.
 - "Is this our certificate?" now verifies the chain instead of matching the issuer's name.
 - The vendored acme-tiny crashed with `CONTACT_EMAIL` against Let's Encrypt (accounts without `contact`), and could not parse OpenSSL 4.0 key output.
 

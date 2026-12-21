@@ -211,8 +211,17 @@ Done on branch `phase-3`. `tests/e2e-pebble.sh` now has 113 checks, including a 
 
 - `KEY_TYPE=rsa-8192` (or any RSA size from 2048 to 8192, which VMware documents for ESXi), for users who want a larger key than 4096. Generating an 8192-bit key on a small host takes minutes, so it should log that it is slow.
 
+### Best-effort support for ESXi 6.5 and 6.7 (after 1.0)
+
+Both are end-of-life, but some homelabs still run them. No separate backport looks necessary: the code already targets Python 3.5 and OpenSSL 1.0.x for ESXi 7.0. Reported versions (from a third-party blog, not VMware docs): Python 3.5.6 on 6.5 U3 and 3.5.10 on 6.7 U3. ESXi 7.0 uses the OpenSSL 1.0.2 series, and 6.7 points to 1.0.2k too. Every `openssl` command and option the scripts use exists in 1.0.2.
+
+1. **Confirm on real hosts** (needs 6.5 U3 and 6.7 U3 installers): `python3 --version; openssl version`, then the real-host checklist above. 6.x has no `execInstalledOnly`, but check which `/etc/init.d` scripts handle `ssl_reset`, the `endpoints.conf` format, and the `esxcli network firewall ruleset list` output.
+2. **CI:** run the unit tests (and if possible the e2e test) on Python 3.5 with OpenSSL 1.0.2 or 1.1.0, e.g. in a `python:3.5` container, so the 3.5 floor is actually tested and not only checked by `vermin`.
+3. **Docs:** list 6.5/6.7 in the README as "best effort, untested by maintainers" rather than supported, with a known-issues note for anything the host tests turn up.
+4. **Out of scope:** ESXi 6.0 and earlier ship Python 2.7, which would need a real port of the helpers.
+
 ## Open decisions
 
 1. ~~**ACME client:**~~ **Decided:** extend the vendored `acme_tiny.py` (done in Phase 2).
-2. **Support floor:** confirm dropping ESXi 6.x and 7.0 before U3.
+2. **Support floor:** confirm dropping 7.0 before U3. 6.5/6.7: best effort after 1.0 (see "Later"); 6.0 and earlier: out of scope.
 3. ~~**Built-in DNS providers:**~~ **Decided:** hook, acme-dns and RFC 2136 (done in Phase 2). Provider-specific APIs (Cloudflare etc.) stay out of scope; the hook covers them.

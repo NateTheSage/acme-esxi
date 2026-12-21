@@ -7,9 +7,10 @@
 #
 # Released under the GNU GPLv3 License.
 #
-# Usage: renew.sh [renew|force-renew|status|revert|selftest|uninstall]
+# Usage: renew.sh [renew|force-renew|dry-run|status|revert|selftest|uninstall]
 #   renew        Renew the certificate if it is due (default; run daily by cron)
 #   force-renew  Renew now, regardless of expiry
+#   dry-run      Get a test certificate (Let's Encrypt staging) and install nothing
 #   status       Show the current certificate, renewal decision and last result
 #   revert       Re-install the certificate that was active before the last install
 #   selftest     Check the configuration and prerequisites
@@ -21,10 +22,13 @@ umask 077
 LOCALDIR=$(dirname "$(readlink -f "$0")")
 LOCALSCRIPT=$(basename "$0")
 HELPER="$LOCALDIR/acme_esxi_helper.py"
+DNS_HELPER="$LOCALDIR/acme_esxi_dns.py"
+LE_PRODUCTION="https://acme-v02.api.letsencrypt.org/directory"
+LE_STAGING="https://acme-staging-v02.api.letsencrypt.org/directory"
 
 # --- Settings. Override any of these in renew.cfg -----------------------------
 DOMAIN=$(grep "adv/Misc/HostName" /etc/vmware/esx.conf 2>/dev/null | awk '{print $3}' | xargs || true)
-DIRECTORY_URL="https://acme-v02.api.letsencrypt.org/directory"
+DIRECTORY_URL="$LE_PRODUCTION"
 # CA bundle used to verify the ACME server's TLS certificate and to recognise
 # certificates issued by this CA. Point it at your private CA's root when not
 # using Let's Encrypt.
@@ -42,6 +46,41 @@ VERIFY_TIMEOUT=120
 # Default: the directory holding renew.cfg, else /etc/acme-esxi.
 STATE_DIR=""
 ACCOUNTKEY=""
+# Certificate: rsa-2048 (default), rsa-3072, rsa-4096; ec-p256/ec-p384 are not
+# documented as supported by ESXi. EXTRA_SANS: more host names, space-separated.
+KEY_TYPE="rsa-2048"
+REUSE_KEY=false
+EXTRA_SANS=""
+ACME_PROFILE=""
+CONTACT_EMAIL=""
+# External Account Binding, if the CA requires it (step-ca, ZeroSSL, some private CAs).
+EAB_KID=""
+EAB_HMAC_KEY=""
+# Validation: http-01 (CA connects to port 80) or dns-01 (no inbound access needed).
+CHALLENGE="http-01"
+DNS_PROVIDER=""
+DNS_HOOK=""
+DNS_PROPAGATION_SECONDS=0
+ACMEDNS_URL=""
+ACMEDNS_USERNAME=""
+ACMEDNS_PASSWORD=""
+ACMEDNS_SUBDOMAIN=""
+RFC2136_SERVER=""
+RFC2136_PORT=53
+RFC2136_PROTOCOL="udp"
+RFC2136_ZONE=""
+RFC2136_TSIG_NAME=""
+RFC2136_TSIG_ALGORITHM="hmac-sha256"
+RFC2136_TSIG_SECRET=""
+# Directory for "dry-run". Default: Let's Encrypt staging when using Let's Encrypt,
+# else DIRECTORY_URL (a private CA usually has no staging environment).
+DRY_RUN_DIRECTORY_URL=""
+
+SETTINGS="DOMAIN DIRECTORY_URL SSL_CERT_FILE RENEW_DAYS REGENERATE_CERT VERIFY_SERVED_CERT VERIFY_TIMEOUT
+  STATE_DIR ACCOUNTKEY KEY_TYPE REUSE_KEY EXTRA_SANS ACME_PROFILE CONTACT_EMAIL EAB_KID EAB_HMAC_KEY
+  CHALLENGE DNS_PROVIDER DNS_HOOK DNS_PROPAGATION_SECONDS ACMEDNS_URL ACMEDNS_USERNAME ACMEDNS_PASSWORD
+  ACMEDNS_SUBDOMAIN RFC2136_SERVER RFC2136_PORT RFC2136_PROTOCOL RFC2136_ZONE RFC2136_TSIG_NAME
+  RFC2136_TSIG_ALGORITHM RFC2136_TSIG_SECRET DRY_RUN_DIRECTORY_URL"
 
 VMWARE_CRT="/etc/vmware/ssl/rui.crt"
 VMWARE_KEY="/etc/vmware/ssl/rui.key"
@@ -65,14 +104,73 @@ find_config() {
   done
 }
 
+# Read KEY=value settings as data: nothing in the file is executed. Values may
+# be quoted with "..." or '...'; anything else ($(...), backticks, ;) is literal.
+# Only known settings are accepted, and only from a root-owned file that is not
+# group- or world-writable, since it can hold credentials.
+load_config() {
+  file=$1
+  # shellcheck disable=SC2012 # BusyBox has no portable stat/find -printf
+  perms=$(ls -ln "$file" | awk '{print $1, $3}')
+  case "$perms" in
+    ?????w????\ *|????????w?\ *)
+      echo "Error: refusing to read $file: it is group- or world-writable (run: chmod 600 $file)" >&2
+      exit 1 ;;
+    *\ 0) ;;
+    *)
+      echo "Error: refusing to read $file: it is not owned by root" >&2
+      exit 1 ;;
+  esac
+  known=" $(printf '%s' "$SETTINGS" | tr -s ' \n' '  ') "
+  lineno=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    line=$(printf '%s' "$line" | tr -d '\r')
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in ''|'#'*) continue ;; esac
+    line=${line#export }
+    key=${line%%=*}
+    value=${line#*=}
+    if [ "$key" = "$line" ]; then
+      echo "Warning: $file:$lineno: ignoring line without '='" >&2
+      continue
+    fi
+    case "$key" in
+      ''|*[!A-Z0-9_]*) echo "Warning: $file:$lineno: ignoring invalid setting name" >&2; continue ;;
+    esac
+    case "$known" in
+      *" $key "*) ;;
+      *) echo "Warning: $file:$lineno: unknown setting $key ignored" >&2; continue ;;
+    esac
+    case "$value" in
+      \"*|\'*)
+        case "$value" in \"*) q='"' ;; *) q="'" ;; esac
+        rest=${value#?}
+        case "$rest" in
+          *"$q"*) ;;
+          *) echo "Warning: $file:$lineno: missing closing quote, $key ignored" >&2; continue ;;
+        esac
+        value=${rest%%"$q"*}
+        rest=${rest#*"$q"}
+        rest=${rest#"${rest%%[![:space:]]*}"}
+        case "$rest" in
+          ''|'#'*) ;;
+          *) echo "Warning: $file:$lineno: text after the closing quote of $key ignored" >&2 ;;
+        esac ;;
+      *)
+        value=${value%%[[:space:]]#*}
+        value=${value%"${value##*[![:space:]]}"} ;;
+    esac
+    eval "$key=\$value"
+  done < "$file"
+}
+
 CONFIG_FILE=$(find_config)
 if [ -r "$LOCALDIR/renew.cfg" ]; then
-  # shellcheck source=/dev/null
-  . "$LOCALDIR/renew.cfg"
+  load_config "$LOCALDIR/renew.cfg"
 fi
 if [ -n "$CONFIG_FILE" ]; then
-  # shellcheck source=/dev/null
-  . "$CONFIG_FILE"
+  load_config "$CONFIG_FILE"
 fi
 
 if [ -z "$STATE_DIR" ]; then
@@ -150,9 +248,20 @@ is_ours() {
   [ -r "$1" ] && openssl verify -CAfile "$SSL_CERT_FILE" -untrusted "$1" "$1" > /dev/null 2>&1
 }
 
+# Does certificate $1 carry DNS name $2 (default: the host name)?
 has_san() {
-  domain_re=$(echo "$DOMAIN" | sed 's/\./\\./g')
-  openssl x509 -noout -text -in "$1" 2>/dev/null | grep -Eq "DNS:${domain_re}(,|\$| )"
+  name_re=$(echo "${2:-$DOMAIN}" | sed 's/\./\\./g')
+  openssl x509 -noout -text -in "$1" 2>/dev/null | grep -Eq "DNS:${name_re}(,|\$| )"
+}
+
+# All names the certificate must carry: the host name plus EXTRA_SANS.
+cert_names() {
+  echo "$DOMAIN"
+  for n in $EXTRA_SANS; do [ "$n" = "$DOMAIN" ] || echo "$n"; done
+}
+
+has_all_names() {
+  for n in $(cert_names); do has_san "$1" "$n" || return 1; done
 }
 
 is_expired() {
@@ -238,11 +347,13 @@ validate_cert() {
     log_error "Validation failed: certificate does not match the private key."
     return 1
   fi
-  if ! has_san "$crt"; then
-    log_error "Validation failed: certificate is not issued for ${DOMAIN}."
-    return 1
-  fi
-  if ! is_ours "$crt"; then
+  for n in $(cert_names); do
+    if ! has_san "$crt" "$n"; then
+      log_error "Validation failed: certificate does not include ${n}."
+      return 1
+    fi
+  done
+  if [ "${3:-}" != no-chain ] && ! is_ours "$crt"; then
     log_error "Validation failed: certificate chain does not verify against ${SSL_CERT_FILE}."
     return 1
   fi
@@ -295,37 +406,109 @@ ensure_account_key() {
   chmod 0600 "$ACCOUNTKEY"
 }
 
-# Obtain a certificate into $WORK and install it.
+# Write a new private key of KEY_TYPE to $1.
+generate_key() {
+  case "$KEY_TYPE" in
+    rsa-2048|rsa-3072|rsa-4096) openssl genrsa -out "$1" "${KEY_TYPE#rsa-}" 2> /dev/null ;;
+    ec-p256) openssl ecparam -name prime256v1 -genkey -noout -out "$1" ;;
+    ec-p384) openssl ecparam -name secp384r1 -genkey -noout -out "$1" ;;
+    *) log_error "Unknown KEY_TYPE '$KEY_TYPE' (use rsa-2048, rsa-3072, rsa-4096, ec-p256 or ec-p384)."; return 1 ;;
+  esac
+}
+
+# Does key $1 match KEY_TYPE?
+key_is_type() {
+  case "$KEY_TYPE" in
+    rsa-*) bits=${KEY_TYPE#rsa-} ;;
+    ec-p256) bits=256 ;;
+    ec-p384) bits=384 ;;
+    *) return 1 ;;
+  esac
+  openssl pkey -in "$1" -noout -text 2> /dev/null | head -n 1 | grep -q "(${bits} bit"
+}
+
+# Domain key for the next certificate: reused from STATE_DIR with REUSE_KEY=true.
+prepare_domain_key() {
+  if [ "$REUSE_KEY" = true ]; then
+    if [ -s "$STATE_DIR/domain.key" ] && key_is_type "$STATE_DIR/domain.key"; then
+      log "Reusing the private key in $STATE_DIR/domain.key."
+    else
+      generate_key "$STATE_DIR/domain.key" || return 1
+    fi
+    cp "$STATE_DIR/domain.key" "$WORK/domain.key"
+  else
+    generate_key "$WORK/domain.key"
+  fi
+}
+
+# Obtain a certificate from directory $1 into $WORK/domain.crt.
 # Called from an "if", where set -e does not apply: every step checks for errors.
-issue_and_install() {
+issue() {
+  directory=$1
   WORK="/tmp/acme-esxi.$$"
   rm -rf "$WORK"
   mkdir "$WORK" || return 1
   mkdir -p "$WORK/www/.well-known/acme-challenge" || return 1
 
   ensure_account_key || return 1
-  openssl genrsa -out "$WORK/domain.key" 4096 2> /dev/null || return 1
-  # Hostname in subjectAltName as well as CN: some ACME CAs only look at SANs.
+  prepare_domain_key || return 1
+  sans=""
+  for n in $(cert_names); do sans="${sans:+$sans,}DNS:$n"; done
+  # Names in subjectAltName as well as CN: some ACME CAs only look at SANs.
   # A generated config (rather than -addext) keeps this working with OpenSSL 1.0.x.
-  printf '[req]\ndistinguished_name=dn\nreq_extensions=ext\nprompt=no\n[dn]\nCN=%s\n[ext]\nsubjectAltName=DNS:%s\n' \
-    "$DOMAIN" "$DOMAIN" > "$WORK/csr.cnf" || return 1
+  printf '[req]\ndistinguished_name=dn\nreq_extensions=ext\nprompt=no\n[dn]\nCN=%s\n[ext]\nsubjectAltName=%s\n' \
+    "$DOMAIN" "$sans" > "$WORK/csr.cnf" || return 1
   openssl req -new -sha256 -key "$WORK/domain.key" -config "$WORK/csr.cnf" -out "$WORK/domain.csr" || return 1
 
-  ensure_endpoint || return 1
-  # Serve only the challenge directory; keys stay outside the web root.
-  (cd "$WORK/www" && exec python -m http.server "$CHALLENGE_PORT") > /dev/null 2>&1 &
-  HTTP_PID=$!
+  set -- --account-key "$ACCOUNTKEY" --csr "$WORK/domain.csr" --directory-url "$directory" --challenge "$CHALLENGE"
+  if [ "$CHALLENGE" = dns-01 ]; then
+    set -- "$@" --dns-wait "$DNS_PROPAGATION_SECONDS"
+  else
+    ensure_endpoint || return 1
+    # Serve only the challenge directory; keys stay outside the web root.
+    (cd "$WORK/www" && exec python -m http.server "$CHALLENGE_PORT") > /dev/null 2>&1 &
+    HTTP_PID=$!
+    set -- "$@" --acme-dir "$WORK/www/.well-known/acme-challenge"
+  fi
+  [ -n "$ACME_PROFILE" ] && set -- "$@" --profile "$ACME_PROFILE"
+  [ -n "$CONTACT_EMAIL" ] && set -- "$@" --contact "mailto:$CONTACT_EMAIL"
+  [ -n "$EAB_KID" ] && set -- "$@" --eab-kid "$EAB_KID"
+  # ARI: tell the CA which certificate this one replaces (only for our own, same CA).
+  if [ "$directory" = "$DIRECTORY_URL" ] && is_ours "$VMWARE_CRT"; then
+    if certid=$(python "$HELPER" certid --cert "$VMWARE_CRT" 2> /dev/null); then
+      set -- "$@" --replaces "$certid"
+    fi
+  fi
 
-  if ! python "$LOCALDIR/acme_tiny.py" --account-key "$ACCOUNTKEY" --csr "$WORK/domain.csr" \
-      --acme-dir "$WORK/www/.well-known/acme-challenge" --directory-url "$DIRECTORY_URL" > "$WORK/domain.crt"; then
+  # Secrets reach the client through its environment only, never its command line.
+  if ! (
+    export EAB_HMAC_KEY DNS_PROVIDER DNS_HOOK ACMEDNS_URL ACMEDNS_USERNAME ACMEDNS_PASSWORD ACMEDNS_SUBDOMAIN \
+      RFC2136_SERVER RFC2136_PORT RFC2136_PROTOCOL RFC2136_ZONE RFC2136_TSIG_NAME RFC2136_TSIG_ALGORITHM RFC2136_TSIG_SECRET
+    exec python "$LOCALDIR/acme_tiny.py" "$@"
+  ) > "$WORK/domain.crt"; then
     log_error "The ACME CA did not issue a certificate."
     return 1
   fi
-  kill "$HTTP_PID" 2>/dev/null || true
-  HTTP_PID=""
+  if [ -n "$HTTP_PID" ]; then
+    kill "$HTTP_PID" 2>/dev/null || true
+    HTTP_PID=""
+  fi
+}
 
+issue_and_install() {
+  issue "$DIRECTORY_URL" || return 1
   validate_cert "$WORK/domain.crt" "$WORK/domain.key" || return 1
   install_cert "$WORK/domain.crt" "$WORK/domain.key" || return 1
+}
+
+dry_run_directory() {
+  if [ -n "$DRY_RUN_DIRECTORY_URL" ]; then
+    echo "$DRY_RUN_DIRECTORY_URL"
+  elif [ "$DIRECTORY_URL" = "$LE_PRODUCTION" ]; then
+    echo "$LE_STAGING"
+  else
+    echo "$DIRECTORY_URL"
+  fi
 }
 
 # Print "renew<TAB>reason" or "wait<TAB>reason" for the installed certificate.
@@ -334,6 +517,8 @@ renewal_decision() {
     printf 'renew\tno certificate installed\n'
   elif ! has_san "$VMWARE_CRT"; then
     printf 'renew\tinstalled certificate is not for %s\n' "$DOMAIN"
+  elif ! has_all_names "$VMWARE_CRT"; then
+    printf 'renew\tinstalled certificate is missing a name from EXTRA_SANS\n'
   elif ! is_ours "$VMWARE_CRT"; then
     printf 'renew\tinstalled certificate was not issued by the configured ACME CA\n'
   elif [ -n "$RENEW_DAYS" ]; then
@@ -344,9 +529,16 @@ renewal_decision() {
 }
 
 # --- Commands ------------------------------------------------------------------
+warn_key_type() {
+  case "$KEY_TYPE" in
+    ec-*) log_error "Warning: KEY_TYPE=$KEY_TYPE. VMware documents only RSA keys for ESXi certificates; if the host client stops working, run: $0 revert" ;;
+  esac
+}
+
 cmd_renew() {
   force=$1
   check_fqdn
+  warn_key_type
   acquire_lock
   ensure_cron
   ensure_firewall
@@ -381,6 +573,20 @@ cmd_renew() {
     log_error "Error: renewal failed. Keeping the existing certificate."
   fi
   exit 1
+}
+
+cmd_dry_run() {
+  check_fqdn
+  warn_key_type
+  acquire_lock
+  ensure_firewall
+  directory=$(dry_run_directory)
+  log "Dry run against $directory ($CHALLENGE). Nothing will be installed."
+  issue "$directory" || die "Dry run failed: no certificate issued."
+  # Staging certificates chain to test roots that are not in SSL_CERT_FILE.
+  if [ "$directory" = "$DIRECTORY_URL" ]; then chain=""; else chain=no-chain; fi
+  validate_cert "$WORK/domain.crt" "$WORK/domain.key" $chain || die "Dry run failed: the issued certificate did not validate."
+  log "Dry run succeeded: issued a certificate for $(cert_names | tr '\n' ' ')(not installed)."
 }
 
 cmd_revert() {
@@ -432,7 +638,9 @@ cmd_status() {
     *) persist="not on a datastore: may not survive a reboot" ;;
   esac
   echo "State directory: $STATE_DIR ($persist)"
-  echo "ACME directory:  $DIRECTORY_URL"
+  echo "ACME directory:  $DIRECTORY_URL${ACME_PROFILE:+ (profile $ACME_PROFILE)}"
+  echo "Validation:      $CHALLENGE${DNS_PROVIDER:+ via $DNS_PROVIDER}"
+  echo "Names:           $(cert_names | tr '\n' ' ')(key $KEY_TYPE${REUSE_KEY:+, reuse=$REUSE_KEY})"
   if [ -e "$VMWARE_CRT" ]; then
     echo "Certificate:     $(openssl x509 -noout -issuer -in "$VMWARE_CRT" | sed 's/^issuer= *//')"
     echo "Expires:         $(openssl x509 -noout -enddate -in "$VMWARE_CRT" | cut -d= -f2-)"
@@ -490,6 +698,30 @@ cmd_selftest() {
   else
     bad "ACME directory $DIRECTORY_URL: $out (is the httpClient firewall ruleset enabled?)"
   fi
+  case "$KEY_TYPE" in
+    rsa-2048|rsa-3072|rsa-4096) ok "key type $KEY_TYPE" ;;
+    ec-p256|ec-p384) warn "key type $KEY_TYPE: VMware documents only RSA keys for ESXi certificates" ;;
+    *) bad "unknown KEY_TYPE '$KEY_TYPE'" ;;
+  esac
+  case "${EAB_KID:+kid}/${EAB_HMAC_KEY:+key}" in
+    kid/|/key) bad "set both EAB_KID and EAB_HMAC_KEY, or neither" ;;
+    kid/key) ok "External Account Binding configured (key id $EAB_KID)" ;;
+  esac
+  case "$CHALLENGE" in
+    http-01) ok "validation http-01: the CA must reach http://${DOMAIN}/ on port 80" ;;
+    dns-01)
+      if out=$(
+        export DNS_PROVIDER DNS_HOOK ACMEDNS_URL ACMEDNS_USERNAME ACMEDNS_PASSWORD ACMEDNS_SUBDOMAIN \
+          RFC2136_SERVER RFC2136_PORT RFC2136_PROTOCOL RFC2136_ZONE RFC2136_TSIG_NAME RFC2136_TSIG_ALGORITHM RFC2136_TSIG_SECRET
+        # shellcheck disable=SC2046 # one argument per host name
+        python "$DNS_HELPER" check $(cert_names) 2>&1
+      ); then
+        ok "validation dns-01 via ${DNS_PROVIDER}: $out"
+      else
+        bad "validation dns-01: $out"
+      fi ;;
+    *) bad "CHALLENGE must be http-01 or dns-01 (got '$CHALLENGE')" ;;
+  esac
   if grep -qF "$CRON_CMD" "$CRONTAB" 2>/dev/null; then ok "daily renewal is scheduled"; else warn "renewal is not scheduled yet (added on the next run)"; fi
   [ "$failures" -eq 0 ]
 }
@@ -497,13 +729,14 @@ cmd_selftest() {
 case "${1:-renew}" in
   renew) cmd_renew 0 ;;
   force-renew) cmd_renew 1 ;;
+  dry-run) cmd_dry_run ;;
   status) cmd_status ;;
   revert) cmd_revert ;;
   selftest) cmd_selftest ;;
   uninstall) cmd_uninstall ;;
-  -h|--help|help) sed -n '10,16p' "$0" ;;
+  -h|--help|help) sed -n '10,17p' "$0" ;;
   *)
-    echo "Usage: $LOCALSCRIPT [renew|force-renew|status|revert|selftest|uninstall]" >&2
+    echo "Usage: $LOCALSCRIPT [renew|force-renew|dry-run|status|revert|selftest|uninstall]" >&2
     exit 2
     ;;
 esac

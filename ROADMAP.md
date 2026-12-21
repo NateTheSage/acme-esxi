@@ -74,7 +74,7 @@ Done on branch `phase-1`. Covered by `tests/e2e-pebble.sh` (56 checks against Pe
 
 | # | Status |
 |---|--------|
-| 1.1 | ✅ Documented: 7.0 U3 / 8.0 U3, 6.x dropped. The helper needs Python 3.3+ (checked with `vermin` in CI). **[verify]** on real hosts. |
+| 1.1 | ✅ Documented: 7.0 U3 / 8.0 U3, 6.x dropped. The helpers need Python 3.5+ (checked with `vermin` in CI). **[verify]** on real hosts. |
 | 1.2 | ◐ Config is also found at `<datastore>/acme-esxi/renew.cfg`, and state (account key, backups, last result) lives next to the config. `status` and `selftest` warn when state is not on a datastore. Whether `/etc/acme-esxi` itself persists is still **[verify]**. |
 | 1.3 | ✅ `renew.sh renew\|force-renew\|status\|revert\|selftest\|uninstall`, `set -eu`, cleanup `trap`, and a lock in `/var/run` (exit 75 when held, stale locks recovered). |
 | 1.4 | ✅ New certs must match the key and host name, chain to `SSL_CERT_FILE` and be unexpired. Backups go to `backup/original.*` (pre-acme-esxi) and `backup/previous.*`. Port 443 is checked and the install rolled back if the new cert isn't served. |
@@ -120,6 +120,19 @@ Done on branch `phase-1`. Covered by `tests/e2e-pebble.sh` (56 checks against Pe
 
 2.6 **Configuration file.** Document every key. Parse it as `KEY=value` data rather than `source`-ing it (see 3.5). Provide an example config in the package.
 
+### Phase 2 status
+
+Done on branch `phase-2`, with `acme_tiny.py` extended in place (open decision 1) and RFC 2136 added as a built-in provider (open decision 3). `tests/e2e-pebble.sh` now runs against two Pebble instances (one requiring EAB) and a real BIND server instead of `pebble-challtestsrv`: 104 checks. `tests/test_dns.py` adds 19 unit tests (32 in all). Four deliberately broken variants were each caught: an RFC 2136 provider that never publishes, a config parser that expands `$(...)`, one that keeps a trailing comment after a quoted value, and an EAB key passed on the command line.
+
+| # | Status |
+|---|--------|
+| 2.1 | ✅ `CHALLENGE=dns-01` with `DNS_PROVIDER=acme-dns`, `rfc2136` (TSIG hmac-sha256/384/512, UDP with TCP fallback, zone found from the SOA, waits until the server shows the record) or `hook`. New stdlib-only module `acme_esxi_dns.py`; `selftest` checks the provider, and for RFC 2136 sends a TSIG-signed query, so a wrong key is caught before renewal time. Records are removed after validation, also on failure. |
+| 2.2 | ✅ HTTP-01 stays the default. Hardening is Phase 3. |
+| 2.3 | ✅ `EAB_KID`/`EAB_HMAC_KEY` (HS256, RFC 8555 7.3.4); a CA that requires EAB without it configured gives a clear error. `DIRECTORY_URL` and `SSL_CERT_FILE` as before. |
+| 2.4 | ✅ `KEY_TYPE`, `REUSE_KEY`, `EXTRA_SANS`, `ACME_PROFILE` (checked against the directory's `meta.profiles`), `CONTACT_EMAIL`. **Deviation:** the default is RSA 2048, not ECDSA P-256, because VMware documents only RSA keys for ESXi. EC keys work but log a warning; **[verify]** on real hosts. Also added: ARI `replaces` on renewal orders, with a retry without it if the CA refuses (e.g. `alreadyReplaced` after a revert). |
+| 2.5 | ✅ `dry-run` (Let's Encrypt staging when using Let's Encrypt production, or `DRY_RUN_DIRECTORY_URL`). `status` and syslog were done in Phase 1; `status` now shows names, key type and profile. Errors from the ACME client are one line instead of a traceback. |
+| 2.6 | ✅ Parsed as data with a whitelist of settings; quoted values, trailing comments and `export` are accepted, and unknown settings warned about. Refused unless root-owned and not group/world-writable (this is also 3.5). Every key is in the README and in `renew.cfg.example`, which is packaged. |
+
 ---
 
 ## Phase 3 — Security review
@@ -132,7 +145,7 @@ ESXi is a locked-down appliance and this package runs as root on it, so the bar 
 | 3.2 | The challenge route is permanently added to `rhttpproxy` endpoints. | `endpoints.conf`, never removed | Add it only during validation and remove it afterwards. Prefer DNS-01, which needs no inbound path at all. |
 | 3.3 | The `httpClient` firewall ruleset is enabled and **never turned off**. It allows all outbound HTTP/HTTPS. | `renew.sh:94` | Restore the previous state after the run, or ship a dedicated narrow ruleset in the VIB **[verify]**. |
 | 3.4 | The challenge server is killed with `kill -9` and leaks if the script fails. | `renew.sh:102` | `trap` cleanup on every exit path. |
-| 3.5 | Config is `source`d as shell, so whoever can write it runs code as root. | `renew.sh:28-34` | Parse it as data, refuse to read a file that isn't root-owned with mode 0600, and give DNS credentials the same permissions. |
+| 3.5 | Config is `source`d as shell, so whoever can write it runs code as root. | `renew.sh:28-34` | Parse it as data, refuse to read a file that isn't root-owned with mode 0600, and give DNS credentials the same permissions. ✅ Done in Phase 2 (2.6). |
 | 3.6 | ESXi's `castore.pem` is overwritten with the bundled roots. | `renew.sh:110` | Don't touch it by default. Offer an opt-in *append* for private CA roots only. |
 | 3.7 | Key handling: keys are written before `chmod`, live in `/opt`, and the account key may be regenerated every boot. | `renew.sh:87-91` | Set `umask 077` before creating anything, and store keys in persistent state with mode 0600. |
 | 3.8 | Weak TLS posture toward the CA. | the bundle *is* the only trust | Always verify TLS with no insecure flag, and pin the configurable CA bundle for private CAs. |
@@ -173,6 +186,6 @@ ESXi is a locked-down appliance and this package runs as root on it, so the bar 
 
 ## Open decisions
 
-1. **ACME client:** extend the vendored `acme_tiny.py` (small and auditable, but it has no DNS-01, EAB, ARI or profiles) or write a compact in-house client. Third-party clients like `acme.sh` assume tools that aren't on ESXi **[verify]**.
+1. ~~**ACME client:**~~ **Decided:** extend the vendored `acme_tiny.py` (done in Phase 2).
 2. **Support floor:** confirm dropping ESXi 6.x and 7.0 before U3.
-3. **Built-in DNS providers:** hooks plus acme-dns only, or ship one or two direct provider integrations too?
+3. ~~**Built-in DNS providers:**~~ **Decided:** hook, acme-dns and RFC 2136 (done in Phase 2). Provider-specific APIs (Cloudflare etc.) stay out of scope; the hook covers them.

@@ -52,6 +52,20 @@ class CertIdTest(unittest.TestCase):
         self.assertTrue(h.ari_cert_id("01", "0A").endswith(".Cg"))   # odd length, no sign byte
         self.assertTrue(h.ari_cert_id("01", "000A").endswith(".Cg"))  # redundant leading zero dropped
 
+    def test_leading_dash_reaches_the_client(self):
+        # base64url can start with "-" (AKI byte 0xF8-0xFB). renew.sh must pass it as
+        # --replaces=ID; "--replaces ID" made argparse reject it as a missing value.
+        cert_id = h.ari_cert_id("F8" + "00" * 19, "01")
+        self.assertTrue(cert_id.startswith("-"))
+        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(repo, "renew.sh")) as f:
+            renew = f.read()
+        self.assertIn('--replaces="$certid"', renew)
+        out = subprocess.run([sys.executable, os.path.join(repo, "acme_tiny.py"), "--account-key", "/nonexistent",
+                              "--csr", "/nonexistent", "--acme-dir", "/nonexistent", "--replaces=" + cert_id],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True).stdout
+        self.assertNotIn("expected one argument", out)
+
 
 class TimeParsingTest(unittest.TestCase):
     def test_rfc3339(self):

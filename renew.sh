@@ -530,13 +530,14 @@ issue() {
     HTTP_PID=$!
     set -- "$@" --acme-dir "$WORK/www/.well-known/acme-challenge"
   fi
-  [ -n "$ACME_PROFILE" ] && set -- "$@" --profile "$ACME_PROFILE"
+  [ -n "$ACME_PROFILE" ] && set -- "$@" --profile="$ACME_PROFILE"
   [ -n "$CONTACT_EMAIL" ] && set -- "$@" --contact "mailto:$CONTACT_EMAIL"
-  [ -n "$EAB_KID" ] && set -- "$@" --eab-kid "$EAB_KID"
+  [ -n "$EAB_KID" ] && set -- "$@" --eab-kid="$EAB_KID"
   # ARI: tell the CA which certificate this one replaces (only for our own, same CA).
   if [ "$directory" = "$DIRECTORY_URL" ] && is_ours "$VMWARE_CRT"; then
     if certid=$(python "$HELPER" certid --cert "$VMWARE_CRT" 2> /dev/null); then
-      set -- "$@" --replaces "$certid"
+      # "=" form: a base64url CertID can start with "-", which argparse would take for an option.
+      set -- "$@" --replaces="$certid"
     fi
   fi
 

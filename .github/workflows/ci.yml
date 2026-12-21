@@ -187,6 +187,9 @@ jobs:
           # A draft made by hand (say, to write the notes first) gets the
           # files. A published release can't: immutable releases lock their
           # files, so release a new version instead.
+          # 0.x versions are trial releases: always pre-releases, never "Latest".
+          set --
+          case "$TAG" in v0.*) set -- --prerelease ;; esac
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [ "$draft" != true ]; then
               echo "::error::$TAG is already published, so its files can't be added. Release a new version."
@@ -194,9 +197,12 @@ jobs:
             fi
             gh release upload "$TAG" packages/* --clobber
           else
-            gh release create "$TAG" packages/* --draft --verify-tag --title "acme-esxi ${TAG#v}" --notes-file notes.md
+            gh release create "$TAG" packages/* --draft --verify-tag --title "acme-esxi ${TAG#v}" --notes-file notes.md "$@"
           fi
           id=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and .draft) | .id')
+          if [ "$#" -gt 0 ]; then  # also a draft made by hand
+            gh api -X PATCH "repos/$GH_REPO/releases/$id" -F prerelease=true -f make_latest=false > /dev/null
+          fi
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
           echo "Draft release $TAG is ready under Releases. Check it over, then approve **Publish release**." >> "$GITHUB_STEP_SUMMARY"
 
@@ -232,5 +238,8 @@ jobs:
 
       - name: Publish
         run: |
-          gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false \
+          # 0.x stays a pre-release even if the box was unticked while reviewing.
+          set -- -F draft=false
+          case "$TAG" in v0.*) set -- "$@" -F prerelease=true -f make_latest=false ;; esac
+          gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" "$@" \
             --jq '"Published \(.html_url) (immutable: \(.immutable | tostring))"' | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,27 +1,22 @@
 # Releasing
 
-Releases are made by `.github/workflows/release.yml` when an `X.Y.Z` tag is pushed (no `v` prefix). The repository has **immutable releases** on, so a published release, its files and its tag can never change. The workflow therefore finishes the release completely as a draft and publishes it only after a maintainer approves.
+Releases use a **Release** button, a draft you check over, and immutable releases; publishing is a final approval step on the workflow run.
 
-1. **CI.** The tagged commit runs the same jobs as every push (`ci.yml`): lint, unit tests, the end-to-end suite, the VIB build and `tests/check-vib.sh`.
-2. **Draft.** The workflow checks that the VIB is version `X.Y.Z-0.0.0`, writes `SHA256SUMS`, attests the build provenance of the VIB and the offline bundle, and creates a **draft** release with all three files. `0.x` versions are marked as pre-releases.
-3. **Approval.** The `Publish release` job waits on the `release` environment. Review the draft under **Releases** (download the files and test them if you like), then approve the deployment on the workflow run.
-4. **Publish.** The job checks that the draft still has exactly the files the run attached, then publishes it. From then on it is immutable.
+1. Add a `## X.Y.Z - YYYY-MM-DD` section to `CHANGELOG.md` (it becomes the release notes), then commit and push to `main`.
+2. On GitHub, open **Actions → Release → Run workflow**, enter the version and run it. It refuses to run if it isn't on `main`, the version isn't `X.Y.Z`, the tag already exists, or `CHANGELOG.md` has no section for it.
+3. It runs the same jobs as every push (`ci.yml`): lint, unit tests, the end-to-end suite, the VIB build and `tests/check-vib.sh`. Only if all of them pass does it tag the commit `vX.Y.Z` and make a **draft** release with `acme-esxi.vib`, `acme-esxi-offline-bundle.zip`, `SHA256SUMS` and the changelog section as notes, after checking the VIB is version `X.Y.Z-0.0.0` and attesting its build provenance.
+   (Pushing a `vX.Y.Z` tag yourself does the same. If you made the draft by hand first, CI attaches the files to it.)
+4. Edit the draft's title and notes if you like, tick **pre-release** for a trial version, and try the downloads.
+5. Approve the waiting **Publish release** job on the workflow run (**Review deployments**). It checks the draft still holds the three files, then publishes it. Don't publish the draft by hand: the job would then fail its check, though the release itself would be fine.
 
-If a run fails or is rejected before publishing, fix the cause and re-run the workflow: an earlier draft of the same tag is replaced. A published version cannot be released again; tag a new version instead.
+Releases are immutable: once published, files can't be added or replaced and the tag can't be reused, so a mistake means a new version. A draft that wasn't approved can be fixed and re-run; CI replaces its files.
 
 ## One-time setup
 
 In **Settings → Environments**, create an environment named `release`:
 
-- **Required reviewers:** add yourself (and anyone else who may approve releases).
-- **Prevent self-review:** leave it off if you push the tags yourself, or you can't approve your own release.
-- **Deployment branches and tags:** "Selected branches and tags", with a tag rule `[0-9]*.[0-9]*.[0-9]*`.
+- **Required reviewers:** yourself (and anyone else who may publish).
+- **Prevent self-review:** off, since you start the releases yourself.
+- **Deployment branches and tags:** "Selected branches and tags", with a branch rule `main` (the Release button runs from `main`) and a tag rule `v*.*.*` (for tags pushed by hand).
 
-Without the environment's required reviewers, GitHub creates the environment on the first run with no protection and the release is published without waiting.
-
-Also recommended: a tag ruleset (**Settings → Rules → Rulesets**) for `[0-9]*.[0-9]*.[0-9]*` that restricts creation, update and deletion to maintainers.
-
-## Checklist before tagging
-
-- `CHANGELOG.md`: the release's section is named and dated (pre-releases can skip this).
-- The real-host checklist in [ROADMAP.md](../ROADMAP.md) has been run on the previous pre-release, for a final release.
+Without required reviewers, the publish job runs without waiting, and GitHub creates an unprotected environment on the first run if none exists.

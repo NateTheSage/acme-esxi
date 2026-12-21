@@ -6,7 +6,7 @@ build/build.sh            # or: python3 build/build_vib.py [--version X.Y.Z] [--
 
 This writes `artifacts/acme-esxi.vib` and `artifacts/acme-esxi-offline-bundle.zip` and prints their SHA-256. It needs only git and Python 3.6+: no Docker and no VMware tools.
 
-- **Version:** the latest `X.Y.Z` git tag, else `0.0.1`, unless `--version` is given. The VIB version is `X.Y.Z-0.0.0`.
+- **Version:** the latest `vX.Y.Z` git tag (without the `v`), else `0.0.1`, unless `--version` is given. The VIB version is `X.Y.Z-0.0.0`.
 - **Contents:** exactly the files listed in `FILES` in `build_vib.py`, installed to `/opt/acme-esxi` and `/etc/init.d/acme-esxi`.
 - **Reproducible:** every timestamp comes from `SOURCE_DATE_EPOCH` (default: the last commit's time), and entries are written in a fixed order, so the same commit always gives byte-identical files.
 - **Unsigned, `community` acceptance level.** See "Security" in the main README.

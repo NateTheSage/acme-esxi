@@ -2,7 +2,11 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased (1.0.0)
+## Unreleased
+
+## 0.9.0 - 2026-12-21
+
+Trial release of the reworked acme-esxi, for testing on real ESXi 7.0 U3 and 8.0 U3 hosts before 1.0.0.
 
 A rework of the whole tool. Earlier builds re-issued a certificate on every run, and could install a broken one. See [ROADMAP.md](ROADMAP.md) for the full list of what was wrong and how it was checked.
 

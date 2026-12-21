@@ -165,7 +165,7 @@ All of these run in CI on every push.
 
 ## Troubleshooting
 
-See [docs/troubleshooting.md](docs/troubleshooting.md). More guides: [DNS-01 setup](docs/dns-01.md) (acme-dns, RFC 2136, hook scripts) and [private ACME CAs](docs/private-ca.md). Report security issues as described in [SECURITY.md](SECURITY.md); changes are listed in [CHANGELOG.md](CHANGELOG.md).
+See [docs/troubleshooting.md](docs/troubleshooting.md). More guides: [DNS-01 setup](docs/dns-01.md) (acme-dns, RFC 2136, hook scripts) and [private ACME CAs](docs/private-ca.md). Report security issues as described in [SECURITY.md](SECURITY.md); changes are listed in [CHANGELOG.md](CHANGELOG.md), and [docs/releasing.md](docs/releasing.md) describes how releases are made.
 
 ## Credits
 

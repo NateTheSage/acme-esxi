@@ -14,7 +14,7 @@ A rework of the whole tool. Earlier builds re-issued a certificate on every run,
 - Certificate options: `KEY_TYPE`, `REUSE_KEY`, `EXTRA_SANS`.
 - Validation of every new certificate before it is installed, a check that port 443 serves it, and automatic rollback if not.
 - Config on a datastore (`/vmfs/volumes/<datastore>/acme-esxi/renew.cfg`), with state kept next to it; `renew.cfg.example` with every setting.
-- Releases with `SHA256SUMS` and a signed build-provenance attestation.
+- Releases with `SHA256SUMS` and a signed build-provenance attestation, published only after a maintainer approves the complete draft.
 - Docs: [DNS-01 setup](docs/dns-01.md), [private CAs](docs/private-ca.md), [troubleshooting](docs/troubleshooting.md), [security policy](SECURITY.md).
 
 ### Changed
@@ -28,6 +28,7 @@ A rework of the whole tool. Earlier builds re-issued a certificate on every run,
 ### Fixed
 - `renew.sh` syntax error and an inverted check that re-issued a certificate on every run.
 - The CSR had no subjectAltName, which current CAs reject.
+- Renewals could fail with `argument --replaces: expected one argument` when the certificate's ARI CertID started with `-`; option values are now passed as `--option=value`.
 - "Is this our certificate?" now verifies the chain instead of matching the issuer's name.
 - The vendored acme-tiny crashed with `CONTACT_EMAIL` against Let's Encrypt (accounts without `contact`), and could not parse OpenSSL 4.0 key output.
 

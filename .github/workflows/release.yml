@@ -1,0 +1,127 @@
+name: Release
+
+# Pushing an X.Y.Z tag builds and tests it (the jobs in ci.yml), then creates a
+# draft release with every file attached and attested. Publishing waits for a
+# reviewer to approve the "release" environment. Immutable releases are on, so
+# the release is complete before it is published and never changes afterwards.
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  draft:
+    name: Draft release
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the draft release
+      id-token: write      # sign the build provenance (Sigstore)
+      attestations: write  # store it
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Retrieve build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: acme-esxi
+
+      - name: Check the build is version ${{ github.ref_name }}
+        run: |
+          ar p acme-esxi.vib descriptor.xml > "$RUNNER_TEMP/descriptor.xml"
+          if ! grep -qF "<version>${TAG}-0.0.0</version>" "$RUNNER_TEMP/descriptor.xml"; then
+            echo "::error::acme-esxi.vib is not version ${TAG}-0.0.0"
+            exit 1
+          fi
+
+      - name: Checksums
+        run: sha256sum acme-esxi.vib acme-esxi-offline-bundle.zip > SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            acme-esxi.vib
+            acme-esxi-offline-bundle.zip
+
+      - name: Create draft release
+        id: draft
+        run: |
+          # A published release is immutable: a version can be released only once.
+          # A draft left by an earlier, unapproved run of this tag is replaced.
+          gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"' > existing
+          while read -r id draft; do
+            if [ "$draft" != true ]; then
+              echo "::error::Release $TAG is already published. Releases are immutable: tag a new version."
+              exit 1
+            fi
+            echo "Deleting earlier draft $id"
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done < existing
+
+          cat > notes.md <<NOTES
+          See [CHANGELOG.md](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md) and the README for installation.
+
+          Verify a download: \`sha256sum -c SHA256SUMS --ignore-missing\`, and that it was built by this repository's CI:
+          \`gh attestation verify acme-esxi.vib --repo $GH_REPO\`
+          NOTES
+
+          set --
+          case "$TAG" in 0.*) set -- --prerelease ;; esac  # 0.x versions are trial releases
+          gh release create "$TAG" --draft --verify-tag --title "acme-esxi $TAG" --notes-file notes.md "$@" \
+            acme-esxi.vib acme-esxi-offline-bundle.zip SHA256SUMS
+          id=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.tag_name == env.TAG and .draft) | .id')
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "Draft release $TAG ($id) is ready for review under Releases." >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish release
+    needs: draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Required reviewers on this environment make this job wait for approval.
+    environment:
+      name: release
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+    permissions:
+      contents: write  # publish the draft
+    env:
+      TAG: ${{ github.ref_name }}
+      RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the draft is unchanged
+        run: |
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" \
+            --jq '[.draft, .tag_name, ([.assets[].name] | sort | join(" "))] | @tsv' > state
+          expected=$(printf 'true\t%s\t%s' "$TAG" "SHA256SUMS acme-esxi-offline-bundle.zip acme-esxi.vib")
+          if [ "$(cat state)" != "$expected" ]; then
+            echo "::error::Draft $RELEASE_ID is not the one this run created: $(cat state)"
+            exit 1
+          fi
+
+      - name: Publish
+        run: |
+          gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false \
+            --jq '"Published \(.html_url) (immutable: \(.immutable | tostring))"' | tee -a "$GITHUB_STEP_SUMMARY"

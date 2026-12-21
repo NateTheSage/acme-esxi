@@ -1,0 +1,138 @@
+# acme-esxi Roadmap to 1.0
+
+Goal: ship acme-esxi as a **finished, low-maintenance product** for homelab ESXi users.
+It should issue and renew certificates without anyone having to watch it.
+It must work for hosts that are **not reachable from the internet**, and it should leave
+the host no less secure than it found it.
+
+Phases are ordered by dependency. Items marked **[verify]** need checking on a real ESXi host.
+
+---
+
+## Phase 0 — Known breakage (blocking)
+
+Nothing else matters until these are fixed. Today the package can't issue a certificate.
+
+| # | Problem | Where | Fix |
+|---|---------|-------|-----|
+| 0.1 | Shell syntax error: `if` without `; then`. The whole script fails to parse. | `renew.sh:113-116` | Rewrite the block. |
+| 0.2 | Inverted logic: falls back to a self-signed cert only when `REGENERATE_CERT=false`. | `renew.sh:113` | Use `if [ "$REGENERATE_CERT" = true ]`. |
+| 0.3 | Issuer check `OU="O=Let's Encrypt / CA"` matches no real issuer string, so every weekly run re-issues. That will hit Let's Encrypt rate limits. | `renew.sh:17,63` | Drop the issuer check. Decide "is this ours?" by comparing against a fingerprint we record at install time. |
+| 0.4 | Leftover find-and-replace text ("Let's Encrypt / CA / CA"). | `renew.sh:73` | Clean up log messages. |
+| 0.5 | GitHub Actions still references `w2c-letsencrypt-esxi.*`, uses retired `actions/*@v2`, and depends on the CentOS 6 `lamw/vibauthor` image (needs `vsyscall=emulate`). | `.github/workflows/ci.yml` | Replace. See Phase 4. |
+| 0.6 | `create_vib.sh` checks for exit code `1`, but a missing tool returns `127`, so missing tools are never caught. | `build/create_vib.sh:12-22` | Use `command -v`. |
+| 0.7 | `VIB_DATE` uses `%I` (12-hour clock) instead of `%M` (minutes). | `build/create_vib.sh:27` | Fix the format string. |
+| 0.8 | Packages every file in the repo root (LICENSE, README, CI files) into `/opt`. | `build/create_vib.sh:83` | Use an explicit file manifest. |
+| 0.9 | The bundled `ca-certificates.crt` (ISRG X1/X2 only) is used for both outbound TLS and to **overwrite** `castore.pem`. A private CA can't work, and ESXi's trust store gets clobbered. | `renew.sh:15,110` | Configure the CA bundle separately. Never overwrite `castore.pem` (see 3.6). |
+| 0.10 | Errors `exit` with status 0, so cron and the user never learn about failures. | `renew.sh` (throughout) | Use non-zero exit codes and log at `daemon.err`. |
+| 0.11 | **[verify]** Persistence. `/opt` lives on the ramdisk, so the **account key and any `/etc/acme-esxi/renew.cfg` are probably lost on reboot**. That means a new ACME account on every boot and lost settings. The README's "Persistent" claim is unproven. | `renew.sh:12,20` | Keep state somewhere persistent (see 1.2). |
+| 0.12 | Only HTTP-01 is implemented, so the advertised "not exposed to the Internet" use case works only with a private ACME CA on the LAN. | design | DNS-01 support (Phase 2). Until then, correct the README. |
+
+---
+
+## Phase 1 — Make the core correct
+
+1.1 **Support matrix.** Officially target **ESXi 7.0 U3 and 8.0 U3** (including the free 8.0 U3e edition) and drop 6.5/6.7, which have been end-of-life since 2022.
+Test the Python baseline each version ships **[verify]**.
+
+1.2 **Persistent state.** Store the config, account key and state somewhere that survives reboots and upgrades.
+Options: ship `/etc/acme-esxi/` files in the VIB with ESXi's sticky-bit and `backup.sh` handling **[verify]**, or use a configurable path on a datastore.
+
+1.3 **Replace `renew.sh` with a structured CLI.** Provide `acme-esxi {renew,status,force-renew,revert,selftest}`.
+Use one shell entry point with strict error handling (`set -eu`), a `trap` for cleanup, and a lock file so cron and boot runs can't overlap.
+
+1.4 **Validate before installing.** Check that the key matches the certificate, the SANs match the hostname, the chain verifies against the configured CA, and the certificate is currently valid.
+Back up the existing `rui.crt` and `rui.key` first, and **roll back automatically** if `hostd` or `rhttpproxy` fails to come back.
+
+1.5 **Explicit service restarts.** Replace the `for s in /etc/init.d/*; do $s | grep ssl_reset` loop, which runs every init script on the host with no arguments, with explicit restarts of `hostd` and `rhttpproxy` (plus anything else confirmed necessary **[verify]**).
+
+1.6 **Clean uninstall.** `remove` should restore the backed-up original certificate (or regenerate it, depending on config), delete the cron entry and the proxy endpoint, and leave no state behind unless the user asks to keep it.
+
+1.7 **Renewal timing that survives shorter lifetimes.** Let's Encrypt's default lifetime drops to 64 days on 2027-02-10 and to 45 days on 2028-02-16.
+Replace the fixed `RENEW_DAYS=30` with **ARI (ACME Renewal Information)**, falling back to "renew at ⅓ of lifetime remaining".
+Run the check daily instead of weekly, with a random delay so hosts don't all hit the CA at once.
+
+---
+
+## Phase 2 — Features and options
+
+2.1 **DNS-01 validation.** This is the feature that delivers on the README's promise. Proposed order:
+   - **Hook interface.** `dns_hook add|del <fqdn> <txt>` runs a user-supplied script, which works with any provider.
+   - **Built-in acme-dns client** (just HTTP and JSON, easy in pure Python). The user CNAMEs `_acme-challenge.esxi.lan.example.com` to an acme-dns instance, so ESXi never holds a credential that can change the real DNS zone. This is the recommended path for internal hosts.
+   - Optional built-in clients for one or two popular providers (for example Cloudflare, or RFC 2136 with TSIG), but only if they can be done without third-party Python packages.
+
+2.2 **HTTP-01 kept as an option**, mainly for LAN-only private CAs, hardened as described in 3.1–3.3.
+
+2.3 **Private CA support as a first-class mode.** Add config for the directory URL, a CA bundle used for outbound TLS, and **External Account Binding (EAB)**, which step-ca, some enterprise CAs and ZeroSSL require.
+
+2.4 **Certificate options:**
+   - Key type ECDSA P-256 (default) or RSA 2048/3072. Today it generates RSA 4096 on every run, which is slow on small hosts.
+   - Option to reuse the key across renewals.
+   - Extra SANs (short hostname, aliases).
+   - ACME profile selection (Let's Encrypt `classic` / `tlsserver` / `shortlived`).
+   - Optional contact email.
+
+2.5 **Operational options:**
+   - Staging toggle.
+   - `--dry-run`, which uses staging and installs nothing.
+   - `status`, which shows the current certificate, issuer, expiry, next check and last result.
+   - Logs to syslog with clear tags so they show up in the host client.
+
+2.6 **Configuration file.** Document every key. Parse it as `KEY=value` data rather than `source`-ing it (see 3.5). Provide an example config in the package.
+
+---
+
+## Phase 3 — Security review
+
+ESXi is a locked-down appliance and this package runs as root on it, so the bar is "no new attack surface beyond the minimum needed for the duration of validation."
+
+| # | Concern | Today | Target |
+|---|---------|-------|--------|
+| 3.1 | The challenge web server serves the **entire install dir, including private keys**. | `python -m http.server 8120` in `$LOCALDIR` | Serve only the challenge directory, bound to `127.0.0.1`, and allow only `GET` on `/.well-known/acme-challenge/<token>`. |
+| 3.2 | The challenge route is permanently added to `rhttpproxy` endpoints. | `endpoints.conf`, never removed | Add it only during validation and remove it afterwards. Prefer DNS-01, which needs no inbound path at all. |
+| 3.3 | The `httpClient` firewall ruleset is enabled and **never turned off**. It allows all outbound HTTP/HTTPS. | `renew.sh:94` | Restore the previous state after the run, or ship a dedicated narrow ruleset in the VIB **[verify]**. |
+| 3.4 | The challenge server is killed with `kill -9` and leaks if the script fails. | `renew.sh:102` | `trap` cleanup on every exit path. |
+| 3.5 | Config is `source`d as shell, so whoever can write it runs code as root. | `renew.sh:28-34` | Parse it as data, refuse to read a file that isn't root-owned with mode 0600, and give DNS credentials the same permissions. |
+| 3.6 | ESXi's `castore.pem` is overwritten with the bundled roots. | `renew.sh:110` | Don't touch it by default. Offer an opt-in *append* for private CA roots only. |
+| 3.7 | Key handling: keys are written before `chmod`, live in `/opt`, and the account key may be regenerated every boot. | `renew.sh:87-91` | Set `umask 077` before creating anything, and store keys in persistent state with mode 0600. |
+| 3.8 | Weak TLS posture toward the CA. | the bundle *is* the only trust | Always verify TLS with no insecure flag, and pin the configurable CA bundle for private CAs. |
+| 3.9 | Unsigned community VIB. Installing means lowering the host acceptance level, and **on 8.x `execInstalledOnly` is on by default** **[verify]**: scripts installed from the VIB may be fine, but anything executed from writable paths is not. | packaging | Run nothing from writable locations. Document the acceptance-level trade-off honestly. Publish checksums and signed release artifacts. |
+| 3.10 | Supply chain: an unmaintained third-party Docker image builds the release, and the vendored `acme_tiny.py` has no version pin. | `build/Dockerfile` | Build the VIB with an in-repo script (no `vibauthor`). Pin and attribute the vendored ACME client. Make builds reproducible. |
+| 3.11 | Secrets may end up in logs (EAB keys, DNS tokens, ACME error bodies). | n/a yet | Redact them, and test that redaction works. |
+
+---
+
+## Phase 4 — Build, test and release
+
+4.1 **Replace `vibauthor`.** Generate `descriptor.xml` and the vgz payload with a small in-repo script that writes the SHA-256 checksums ESXi 8 requires, then wrap the result in an offline bundle (zip). It should run on any Linux CI runner with no Docker and no `vsyscall` hacks.
+
+4.2 **CI (GitHub Actions, current action versions):**
+   - `shellcheck` with `sh -n` targeting BusyBox `ash`.
+   - Python lint and unit tests.
+   - **Integration tests against Pebble** (Let's Encrypt's test ACME server) and a mock acme-dns, using a fake ESXi filesystem layout.
+   - VIB build, with release on tag.
+
+4.3 **Manual test matrix per release:** ESXi 7.0 U3 and 8.0 U3 (nested VMs are fine), covering install, issue, reboot persistence, renew, upgrade and remove, for each validation mode.
+
+4.4 **Docs in-repo** (replacing the wiki reference): README with install, configure, verify and uninstall steps; a `docs/` folder covering DNS-01 setup (acme-dns walkthrough), private CA, troubleshooting, and **Security considerations**; plus a CHANGELOG.
+
+4.5 **Housekeeping:**
+   - Clean up the CI files: remove `.gitlab-ci.yml` or keep it working.
+   - Correct the copyright and credit lines (Johannes Feichtner/w2c, acme-tiny's MIT license).
+   - Add `SECURITY.md` explaining how to report issues.
+   - Fix `.gitignore`.
+
+---
+
+## Definition of "finished" (1.0)
+
+- Every Phase 0–4 item is done or explicitly deferred.
+- An install on a clean 7.0 U3 and 8.0 U3 host survives a reboot and two renewals, and uninstalls cleanly.
+- No inbound exposure is required (DNS-01), and HTTP-01 leaves nothing open afterwards.
+- The README says plainly what is supported. After 1.0 the project moves to **maintenance mode**: fixes only for CA protocol changes and ESXi breakage.
+
+## Open decisions
+
+1. **ACME client:** extend the vendored `acme_tiny.py` (small and auditable, but it has no DNS-01, EAB, ARI or profiles) or write a compact in-house client. Third-party clients like `acme.sh` assume tools that aren't on ESXi **[verify]**.
+2. **Support floor:** confirm dropping ESXi 6.x and 7.0 before U3.
+3. **Built-in DNS providers:** hooks plus acme-dns only, or ship one or two direct provider integrations too?

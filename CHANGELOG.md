@@ -4,6 +4,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Changed
+- Supported versions: ESXi 7.0 and 8.0 with any update (tested on 7.0 U3 and 8.0 U3).
+
 ## 0.9.0 - 2026-12-21
 
 Trial release of the reworked acme-esxi, for testing on real ESXi 7.0 U3 and 8.0 U3 hosts before 1.0.0.

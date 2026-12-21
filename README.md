@@ -4,7 +4,7 @@
 
 `acme-esxi` is a lightweight open-source solution to automatically obtain and renew Let's Encrypt or private ACME CA certificates on standalone VMware ESXi servers. Packaged as a _VIB archive_ or _Offline Bundle_, install/upgrade/removal is possible directly via the web UI or, alternatively, with just a few SSH commands.
 
-> **Status:** under active rework towards a 1.0 release. See [ROADMAP.md](ROADMAP.md) for known limitations and planned work.
+> **Status: pre-release.** [v0.9.0](https://github.com/NateTheSage/acme-esxi/releases/tag/v0.9.0) is the reworked version, published for testing. It passes the automated tests (an end-to-end suite against Pebble, BIND and acme-dns, and a check of the VIB against VMware's own tools), but **has not been tested on a real ESXi host yet**. 1.0.0 follows once it has. If you try it, please [report how it went](https://github.com/NateTheSage/acme-esxi/issues/new/choose), working or not. See [ROADMAP.md](ROADMAP.md) for known limitations and planned work.
 
 Features:
 
@@ -150,7 +150,7 @@ Logs go to syslog (`daemon` facility, tag `acme-esxi`).
 
 ## Supported versions
 
-The 1.0 target is **ESXi 7.0 U3 and 8.0 U3** (including the free 8.0 U3e edition). ESXi 6.x is end-of-life and not supported for 1.0; best-effort support for 6.5 and 6.7 is planned for later (see the roadmap). Releases before this rework were reported working on 6.5, 6.7 and 7.0; the reworked scripts have not been tested on real hardware yet.
+The 1.0 target is **ESXi 7.0 and 8.0, any update** (including the free 8.0 U3e edition). Releases are tested on 7.0 U3 and 8.0 U3; earlier updates of each ship the same BusyBox, OpenSSL and Python tooling, so they are expected to work, and reports either way are welcome. ESXi 6.x is end-of-life and not supported for 1.0; best-effort support for 6.5 and 6.7 is planned for later (see the roadmap). Releases before this rework were reported working on 6.5, 6.7 and 7.0; the reworked scripts have not been tested on real hardware yet.
 
 Requirements on the host are what ESXi ships: BusyBox `sh`, `openssl` and Python 3.5 or later.
 

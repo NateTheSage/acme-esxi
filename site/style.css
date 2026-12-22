@@ -1,0 +1,64 @@
+/* acme-esxi's page: a panel screwed into a rack. Colors come from icon.svg. */
+@font-face{font-family:Barlow;src:url(barlow-500.woff2) format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:Barlow;src:url(barlow-700.woff2) format("woff2");font-weight:700;font-display:swap}
+:root{color-scheme:light;--rack:#22343f;--panel:#f3f6f8;--ink:#1c2a33;--soft:#4a5d69;--steel:#5f7f95;--deep:#3b5566;--brass:#f2b632;--lit:#8df0a6;--line:#ccd7de}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;padding:48px 16px;background:var(--rack) url(pattern.svg);color:var(--ink);font:500 18px/1.55 Barlow,system-ui,sans-serif}
+main{position:relative;max-width:688px;margin:auto;padding:44px clamp(20px,8vw,64px) 44px;border-radius:8px;background:var(--panel);box-shadow:0 3px 0 #b5c3cc,0 16px 40px rgb(0 0 0/.4);text-align:center}
+.screw{position:absolute;width:20px;height:20px;border-radius:50%;background:linear-gradient(35deg,transparent 45%,#5d6f7a 45% 55%,transparent 55%) #b9c6ce;box-shadow:inset 0 0 0 1.5px #8c9ca6}
+.screw:nth-of-type(1){top:14px;left:14px}.screw:nth-of-type(2){top:14px;right:14px}.screw:nth-of-type(3){bottom:14px;left:14px}.screw:nth-of-type(4){bottom:14px;right:14px}
+.icon{display:block;margin:0 auto 10px}
+h1,h2{margin:0;font-weight:700;line-height:1.15;text-wrap:balance}
+h1{font-size:clamp(46px,12vw,72px);letter-spacing:-.02em}
+h2{margin-bottom:8px;font-size:26px}
+p{margin:0 0 14px;text-wrap:pretty}
+a{color:#23566f;text-underline-offset:3px}
+a:hover{color:var(--ink)}
+:focus-visible{outline:3px solid #1a6fa3;outline-offset:3px}
+.first{margin-top:8px;font-size:23px;font-weight:700;line-height:1.3}
+.pitch{max-width:30em;margin-inline:auto;color:var(--soft)}
+.small{margin:10px 0 0;font-size:15px;color:var(--soft)}
+section{margin-top:44px}
+.demo{margin:36px calc(-1*clamp(4px,5vw,36px)) 0;padding:28px clamp(14px,4vw,28px);border-radius:8px;background:#dde6eb}
+.demo input{position:absolute;opacity:0}
+.demo label,.button,button{display:inline-block;padding:10px 22px;border:0;border-radius:6px;background:var(--brass);color:#2b2005;font:700 18px/1.45 Barlow,system-ui,sans-serif;text-decoration:none;cursor:pointer}
+.demo label:hover,.button:hover,button:hover{background:#ffcc57;color:#2b2005}
+.demo input:focus-visible+label{outline:3px solid #1a6fa3;outline-offset:3px}
+.after,#run:checked~label .before{display:none}
+#run:checked~label .after{display:inline}
+.unit{display:flex;align-items:center;gap:20px;margin:20px 0 14px;padding:18px 20px;border-radius:6px;background:var(--deep);color:#fff;text-align:left}
+.vents{flex:none;width:110px;height:34px;background:repeating-linear-gradient(#1f313c 0 5px,transparent 5px 14.5px)}
+.serving{margin:0;line-height:1.35}
+.led{display:inline-block;width:13px;height:13px;margin-right:10px;border-radius:50%;background:var(--lit);box-shadow:0 0 10px var(--lit)}
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0;padding:0;list-style:none}
+.steps li{padding:12px 10px;border-radius:6px;background:var(--panel);color:var(--soft);font-size:16px;line-height:1.3}
+.steps li::before{content:"";display:block;width:22px;height:22px;margin:0 auto 8px;border-radius:50%;box-shadow:inset 0 0 0 2px #a9b9c3}
+#run:checked~.steps li{color:var(--ink);animation:wait .7s step-end backwards}
+#run:checked~.steps li::before{background:#1f7a3d url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 22'%3E%3Cpath d='M6 11.5l3.5 3.5 6.5-7.5' fill='none' stroke='%23fff' stroke-width='2.5'/%3E%3C/svg%3E");box-shadow:none;animation:wait-dot .7s step-end backwards}
+#run:checked~.steps .bad::before{background:#b3401f url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 22'%3E%3Cpath d='M7 7l8 8M15 7l-8 8' stroke='%23fff' stroke-width='2.5'/%3E%3C/svg%3E")}
+#run:checked~.steps li:nth-child(2),#run:checked~.steps li:nth-child(2)::before{animation-duration:1.4s}
+#run:checked~.steps li:nth-child(3),#run:checked~.steps li:nth-child(3)::before{animation-duration:2.4s}
+#run:checked~.steps li:nth-child(4),#run:checked~.steps li:nth-child(4)::before{animation-duration:3.4s}
+#run:checked~.unit .led{animation:led 3.4s step-end}
+@keyframes wait{0%{color:var(--soft)}}
+@keyframes wait-dot{0%{background:none;box-shadow:inset 0 0 0 2px #a9b9c3}}
+@keyframes led{41%{background:var(--brass);box-shadow:0 0 10px var(--brass)}100%{background:var(--lit)}}
+ul{display:grid;grid-template-columns:1fr 1fr;gap:20px 32px;margin:20px 0 0;padding:0;list-style:none;text-align:left}
+ul li{color:var(--soft)}
+ul strong{display:block;color:var(--ink)}
+.warn{padding:22px 24px;border:3px solid var(--brass);border-radius:8px;background:#fff8e4}
+.warn p:last-child{margin:0}
+.get ol{margin:18px 0 0;padding:0;list-style:none;counter-reset:n;text-align:left}
+.get li{position:relative;padding:0 0 22px 48px;counter-increment:n}
+.get li::before{content:counter(n);position:absolute;left:0;top:0;width:32px;height:32px;border-radius:50%;background:var(--deep);color:#fff;font-weight:700;line-height:32px;text-align:center}
+.get li p{margin:2px 0 10px}
+.get .button+p{margin-top:12px}
+pre{margin:0 0 8px;padding:13px 16px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:6px;background:var(--rack);color:#fff;font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+button{padding:5px 16px;background:#d3dee5;color:var(--ink);font-size:16px}
+button:hover{background:#bccbd5;color:var(--ink)}
+code{font:600 .88em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+nav{display:flex;flex-wrap:wrap;justify-content:center;gap:4px 28px;margin:24px 0 8px}
+nav a{padding:8px 0;font-weight:700}
+@media(max-width:560px){body{padding:16px}ul{grid-template-columns:1fr}.steps{grid-template-columns:1fr;gap:8px}.steps li{display:flex;align-items:center;gap:12px;text-align:left}.steps li::before{flex:none;margin:0}.vents{width:44px}.unit{padding:14px 16px;gap:14px}.warn{padding:18px}.get li{padding-left:42px}.get li::before{width:28px;height:28px;line-height:28px}pre{padding:12px;font-size:14px}}
+@media(prefers-reduced-motion:reduce){#run:checked~.steps li,#run:checked~.steps li::before,#run:checked~.unit .led{animation:none!important}}
+pre span{white-space:nowrap}

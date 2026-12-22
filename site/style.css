@@ -59,6 +59,6 @@ button:hover{background:#bccbd5;color:var(--ink)}
 code{font:600 .88em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
 nav{display:flex;flex-wrap:wrap;justify-content:center;gap:4px 28px;margin:24px 0 8px}
 nav a{padding:8px 0;font-weight:700}
-@media(max-width:560px){body{padding:16px}ul{grid-template-columns:1fr}.steps{grid-template-columns:1fr;gap:8px}.steps li{display:flex;align-items:center;gap:12px;text-align:left}.steps li::before{flex:none;margin:0}.vents{width:44px}.unit{padding:14px 16px;gap:14px}.warn{padding:18px}.get li{padding-left:42px}.get li::before{width:28px;height:28px;line-height:28px}pre{padding:12px;font-size:14px}}
+@media(max-width:560px){body{padding:16px}ul{grid-template-columns:1fr}.steps{grid-template-columns:1fr;gap:8px}.steps li{display:flex;align-items:center;gap:12px;text-align:left}.steps li::before{flex:none;margin:0}.vents{width:44px}.unit{padding:14px 16px;gap:14px}.warn{padding:18px}.get li{padding-left:42px}.get li::before{width:28px;height:28px;line-height:28px}pre{padding:11px 10px;font-size:13px}}
 @media(prefers-reduced-motion:reduce){#run:checked~.steps li,#run:checked~.steps li::before,#run:checked~.unit .led{animation:none!important}}
 pre span{white-space:nowrap}

@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>acme-esxi</title>
+<meta name="description" content="Automatic Let's Encrypt or private CA certificates for standalone VMware ESXi hosts, without exposing them to the internet.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="acme-esxi: certificates that renew themselves">
+<meta property="og:description" content="Automatic Let's Encrypt or private CA certificates for standalone VMware ESXi hosts, without exposing them to the internet.">
+<meta property="og:url" content="@URL@/">
+<meta property="og:image" content="@URL@/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#22343f">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <i class="screw"></i><i class="screw"></i><i class="screw"></i><i class="screw"></i>
+  <img class="icon" src="icon.svg" width="120" height="127" alt="">
+  <h1>acme-esxi</h1>
+  <p class="first">ESXi certificates that renew themselves</p>
+  <p class="pitch">Get trusted certificates for a standalone VMware ESXi host from Let's Encrypt or your own private CA. With DNS validation, nothing has to reach the host from the internet.</p>
+
+  <section class="demo" aria-labelledby="demo-title">
+    <h2 id="demo-title">If a new certificate doesn't work</h2>
+    <p id="demo-text">Each one is checked before it's installed. If ESXi still doesn't start serving it, the old one goes back.</p>
+    <input type="checkbox" id="run" aria-describedby="demo-text">
+    <label for="run"><span class="before">Run a bad renewal</span><span class="after">Reset</span></label>
+    <div class="unit">
+      <div class="vents" aria-hidden="true"></div>
+      <p class="serving"><span class="led" aria-hidden="true"></span>Your host is serving the <strong>old certificate</strong></p>
+    </div>
+    <ol class="steps">
+      <li>New certificate checked</li>
+      <li>New certificate installed</li>
+      <li class="bad">ESXi isn't serving it</li>
+      <li>Old certificate put back</li>
+    </ol>
+  </section>
+
+  <section aria-labelledby="more-title">
+    <h2 id="more-title">Set it up once</h2>
+    <ul>
+      <li><strong>Renews on time.</strong> A daily check follows the renewal date your CA suggests.</li>
+      <li><strong>Any ACME CA.</strong> Let's Encrypt, ZeroSSL, or a private one such as step-ca.</li>
+      <li><strong>Try before you trust.</strong> A dry run gets a test certificate and installs nothing.</li>
+      <li><strong>Leaves cleanly.</strong> Uninstalling restores the certificate you had before.</li>
+    </ul>
+  </section>
+
+  <section class="warn" aria-labelledby="warn-title">
+    <h2 id="warn-title">This is a pre-release</h2>
+    <p>It passes its automated tests but hasn't been tested on a real ESXi host yet. Try it on a host you can afford to fix, and <a href="https://github.com/NateTheSage/acme-esxi/issues/new/choose">report how it went</a>, working or not.</p>
+    <p>It's made for ESXi 7.0 and 8.0. The package is unsigned, so it can't be installed on hosts with UEFI Secure Boot on.</p>
+  </section>
+
+  <section class="get" aria-labelledby="get-title">
+    <h2 id="get-title">Install it</h2>
+    <ol>
+      <li><a class="button" href="https://github.com/NateTheSage/acme-esxi/releases">Download from GitHub</a>
+        <p>Get <code>acme-esxi.vib</code> and <code>SHA256SUMS</code>, check the file against its checksum, and copy it to <code>/tmp</code> on the host.</p></li>
+      <li><p>Over SSH, allow community packages. This also allows other unsigned packages on that host.</p>
+        <pre>esxcli software acceptance set <span>--level=CommunitySupported</span></pre></li>
+      <li><p>Install it.</p>
+        <pre>esxcli software vib install -v <span>/tmp/acme-esxi.vib</span></pre></li>
+      <li><p><a href="https://github.com/NateTheSage/acme-esxi#configuration">Configure it</a>, then test your settings. This changes nothing.</p>
+        <pre>/opt/acme-esxi/renew.sh selftest</pre></li>
+      <li><p>Get your certificate.</p>
+        <pre>/opt/acme-esxi/renew.sh renew</pre></li>
+    </ol>
+  </section>
+
+  <nav aria-label="More links">
+    <a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/dns-01.md">DNS setup</a>
+    <a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/private-ca.md">Private CAs</a>
+    <a href="https://github.com/NateTheSage/acme-esxi">GitHub</a>
+    <!-- Change to https://natethesage.github.io/ once that site is live -->
+    <a href="https://github.com/NateTheSage">More by NateTheSage</a>
+  </nav>
+  <p class="small">Based on <a href="https://github.com/w2c/letsencrypt-esxi">letsencrypt-esxi</a> by Johannes Feichtner, with <a href="https://github.com/diafygi/acme-tiny">acme-tiny</a> by Daniel Roesler. Licensed under the GPLv3. An independent project, not affiliated with VMware or Let's Encrypt.</p>
+</main>
+<script src="copy.js"></script>
+</body>
+</html>

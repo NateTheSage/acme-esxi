@@ -4,7 +4,8 @@ name: Site
 # from site/, with download links for the newest published release (a
 # pre-release gets the pre-release notice). Runs when a release is published
 # (the Release workflow starts it; a release published by hand starts it
-# through the release event), when site/ changes on main, or by hand. Until
+# through the release event), when site/ or this workflow changes on main,
+# or by hand. Until
 # Pages is turned on it publishes nothing. Setup: docs/releasing.md → Site.
 
 on:
@@ -12,7 +13,7 @@ on:
     types: [published]
   push:
     branches: [main]
-    paths: ['site/**']
+    paths: ['site/**', '.github/workflows/site.yml']
   workflow_dispatch:
     inputs:
       tag:

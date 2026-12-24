@@ -3,84 +3,272 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>acme-esxi</title>
-<meta name="description" content="Automatic Let's Encrypt or private CA certificates for standalone VMware ESXi hosts, without exposing them to the internet.">
-<meta property="og:type" content="website">
-<meta property="og:title" content="acme-esxi: certificates that renew themselves">
-<meta property="og:description" content="Automatic Let's Encrypt or private CA certificates for standalone VMware ESXi hosts, without exposing them to the internet.">
-<meta property="og:url" content="@URL@/">
-<meta property="og:image" content="@URL@/social-preview.png">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#22343f">
-<link rel="icon" href="icon.svg" type="image/svg+xml">
+<title>acme-esxi: Let's Encrypt and ACME certificates for VMware ESXi</title>
+<meta name="description" content="acme-esxi gets and renews Let's Encrypt or private ACME CA certificates on standalone VMware ESXi 7.0 and 8.0 hosts, with DNS-01 so the host needs no inbound access.">
+<link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<main>
-  <i class="screw"></i><i class="screw"></i><i class="screw"></i><i class="screw"></i>
-  <img class="icon" src="icon.svg" width="120" height="127" alt="">
-  <h1>acme-esxi</h1>
-  <p class="first">ESXi certificates that renew themselves</p>
-  <p class="pitch">Get trusted certificates for a standalone VMware ESXi host from Let's Encrypt or your own private CA. With DNS validation, nothing has to reach the host from the internet.</p>
+<header class="masthead">
+  <div class="wrap">
+    <a class="brand" href="#top" id="top">
+      <img src="mark.svg" alt="" width="44" height="44">
+      <span>acme-esxi</span>
+    </a>
+    <p class="tagline">Let's Encrypt and other ACME certificates for standalone VMware ESXi hosts, renewed automatically.</p>
+    <nav aria-label="On this page">
+      <a href="#download">Download</a>
+      <a href="#install">Install</a>
+      <a href="#configure">Configure</a>
+      <a href="#validation">Validation</a>
+      <a href="#commands">Commands</a>
+      <a href="#security">Security</a>
+      <a href="#docs">Docs</a>
+    </nav>
+  </div>
+</header>
 
-  <section class="demo" aria-labelledby="demo-title">
-    <h2 id="demo-title">If a new certificate doesn't work</h2>
-    <p id="demo-text">Each one is checked before it's installed. If ESXi still doesn't start serving it, the old one goes back.</p>
-    <input type="checkbox" id="run" aria-describedby="demo-text">
-    <label for="run"><span class="before">Run a bad renewal</span><span class="after">Reset</span></label>
-    <div class="unit">
-      <div class="vents" aria-hidden="true"></div>
-      <p class="serving"><span class="led" aria-hidden="true"></span>Your host is serving the <strong>old certificate</strong></p>
+<main class="wrap">
+<!-- prerelease -->
+  <aside class="callout warn" aria-label="Release status">
+    <strong>Pre-release.</strong> Version @VERSION@ is published for testing. It passes the
+    automated tests (an end-to-end suite against the Pebble test CA, BIND and acme-dns, and a
+    check of the VIB against VMware's own tools) but has not been confirmed on a real ESXi host
+    yet. Try it on a host you can rebuild, and please
+    <a href="https://github.com/NateTheSage/acme-esxi/issues/new/choose">report how it went</a>,
+    working or not.
+  </aside>
+<!-- /prerelease -->
+<!-- release -->
+  <aside class="callout" aria-label="Release status">
+    <strong>Current release: @VERSION@.</strong> Changes are listed in the
+    <a href="https://github.com/NateTheSage/acme-esxi/blob/v@VERSION@/CHANGELOG.md">changelog</a>.
+  </aside>
+<!-- /release -->
+
+  <section id="about" aria-labelledby="about-title">
+    <h2 id="about-title">What it does</h2>
+    <p>acme-esxi is a small VIB that keeps the host certificate of an ESXi server (the one the host
+      client and API serve on port 443) valid without manual work. A daily job asks the CA when to
+      renew, gets a new certificate over ACME, installs it, checks that ESXi serves it, and puts the
+      old one back if anything goes wrong.</p>
+    <ul class="features">
+      <li><strong>Renews when the CA says so.</strong> Follows the CA's renewal window
+        (<a href="https://www.rfc-editor.org/rfc/rfc9773">ARI, RFC 9773</a>), or renews with a third
+        of the lifetime left. Keeps working as certificate lifetimes get shorter.</li>
+      <li><strong>No inbound access needed.</strong> DNS-01 validation through acme-dns, RFC 2136
+        dynamic DNS or your own hook script, so the host never has to be reachable from the
+        Internet.</li>
+      <li><strong>Any ACME CA.</strong> Let's Encrypt, CAs that need External Account Binding such
+        as ZeroSSL, or a private CA such as step-ca or LabCA. ACME profiles are supported.</li>
+      <li><strong>Safe installs.</strong> Every new certificate is checked before and after it is
+        installed, and rolled back automatically if ESXi doesn't serve it.</li>
+      <li><strong>Clean removal.</strong> Removing the VIB restores the certificate you had
+        before.</li>
+    </ul>
+
+    <h3>Is it for you?</h3>
+    <div class="fit">
+      <div>
+        <h4>Good fit</h4>
+        <ul>
+          <li>Standalone ESXi 7.0 or 8.0 hosts, any update, including the free 8.0 U3e edition</li>
+          <li>Homelabs and small sites without vCenter</li>
+          <li>Hosts that should not be exposed to the Internet (use DNS-01)</li>
+        </ul>
+      </div>
+      <div>
+        <h4>Not a fit</h4>
+        <ul>
+          <li>Hosts with UEFI Secure Boot: ESXi won't install community-supported VIBs there</li>
+          <li>Hosts whose certificates vCenter manages</li>
+          <li>ESXi 6.x (end of life; best-effort 6.5/6.7 support is planned after 1.0)</li>
+        </ul>
+      </div>
     </div>
+  </section>
+
+  <section id="download" aria-labelledby="download-title">
+    <h2 id="download-title">Download</h2>
+    <p>Version @VERSION@. Pick one of the two packages; both install the same files.</p>
+    <div class="downloads">
+      <a class="button primary" href="https://github.com/NateTheSage/acme-esxi/releases/download/v@VERSION@/acme-esxi.vib">acme-esxi.vib</a>
+      <a class="button" href="https://github.com/NateTheSage/acme-esxi/releases/download/v@VERSION@/acme-esxi-offline-bundle.zip">Offline bundle (.zip)</a>
+      <a class="button" href="https://github.com/NateTheSage/acme-esxi/releases/download/v@VERSION@/SHA256SUMS">SHA256SUMS</a>
+    </div>
+    <p>Check the download before copying it to the host. The second command needs the
+      <a href="https://cli.github.com/">GitHub CLI</a> and confirms the file was built by this
+      project's CI from its public source.</p>
+<pre><code>sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify acme-esxi.vib --repo NateTheSage/acme-esxi</code></pre>
+    <p class="small">All releases: <a href="https://github.com/NateTheSage/acme-esxi/releases">GitHub releases</a>.</p>
+  </section>
+
+  <section id="install" aria-labelledby="install-title">
+    <h2 id="install-title">Install</h2>
+    <p>Copy the VIB to the host (for example to <code>/tmp</code>), then over SSH:</p>
     <ol class="steps">
-      <li>New certificate checked</li>
-      <li>New certificate installed</li>
-      <li class="bad">ESXi isn't serving it</li>
-      <li>Old certificate put back</li>
+      <li>Allow community-supported VIBs. This also allows other unsigned VIBs; see
+        <a href="#security">Security</a>.
+<pre><code>esxcli software acceptance set --level=CommunitySupported</code></pre></li>
+      <li>Install it:
+<pre><code>esxcli software vib install -v /tmp/acme-esxi.vib</code></pre>
+        For the offline bundle, use <code>-d /tmp/acme-esxi-offline-bundle.zip</code> instead.</li>
+      <li>Write a config file (next section), then check it and get the first certificate:
+<pre><code>/opt/acme-esxi/renew.sh selftest
+/opt/acme-esxi/renew.sh renew</code></pre></li>
+    </ol>
+    <p>From then on a cron job runs <code>renew</code> once a day at a random time, and again at
+      boot. To remove acme-esxi and restore your previous certificate:</p>
+<pre><code>esxcli software vib remove -n acme-esxi</code></pre>
+  </section>
+
+  <section id="configure" aria-labelledby="configure-title">
+    <h2 id="configure-title">Configure</h2>
+    <p>Settings are <code>KEY=value</code> lines, read as data and never run as a script. acme-esxi
+      uses the first of these files that exists:</p>
+    <ol>
+      <li>the file named by <code>$ACME_ESXI_CONFIG</code></li>
+      <li><code>/etc/acme-esxi/renew.cfg</code></li>
+      <li><code>/vmfs/volumes/&lt;datastore&gt;/acme-esxi/renew.cfg</code>
+        (<strong>recommended</strong>: datastores survive reboots and upgrades, and the account key
+        and backups are kept next to the file)</li>
+    </ol>
+    <p>The file must be owned by root and not group- or world-writable (<code>chmod 600</code>),
+      because it can hold credentials. Every setting is optional: with no config at all,
+      acme-esxi uses Let's Encrypt with HTTP-01. A commented example with every setting is installed
+      as <code>/opt/acme-esxi/renew.cfg.example</code>.</p>
+
+    <h3>Example: Let's Encrypt with DNS-01 through acme-dns</h3>
+<pre><code># /vmfs/volumes/datastore1/acme-esxi/renew.cfg
+CONTACT_EMAIL="you@example.com"
+CHALLENGE=dns-01
+DNS_PROVIDER=acme-dns
+ACMEDNS_URL="https://auth.example.com"
+ACMEDNS_USERNAME="..."
+ACMEDNS_PASSWORD="..."
+ACMEDNS_SUBDOMAIN="..."</code></pre>
+
+    <h3>Example: a private ACME CA on your network</h3>
+<pre><code>DIRECTORY_URL="https://ca.lab.example/acme/acme/directory"
+SSL_CERT_FILE="/vmfs/volumes/datastore1/acme-esxi/lab-root.pem"</code></pre>
+    <p>Test a configuration without touching the installed certificate with
+      <code>renew.sh dry-run</code>, which gets a certificate from a test CA (Let's Encrypt staging
+      when you use Let's Encrypt) and installs nothing.</p>
+    <p>Every setting (key type, extra names, EAB, profiles, renewal window and more) is described in
+      the <a href="https://github.com/NateTheSage/acme-esxi#configuration">README's configuration
+      reference</a>.</p>
+  </section>
+
+  <section id="how" aria-labelledby="how-title">
+    <h2 id="how-title">How a renewal runs</h2>
+    <ol class="steps">
+      <li>The daily job checks whether the certificate is due, using the CA's renewal window.</li>
+      <li>It enables the <code>httpClient</code> firewall ruleset for outbound HTTPS, if it was off.</li>
+      <li>It proves control of the host name to the CA with HTTP-01 or DNS-01 (next section).</li>
+      <li>It gets the new certificate, checks it, and installs it, keeping a backup of the old one.</li>
+      <li>It checks that port 443 serves the new certificate, and rolls back if it doesn't within two
+        minutes.</li>
+      <li>It turns <code>httpClient</code> off again if it was off before, and logs the result to
+        syslog (tag <code>acme-esxi</code>).</li>
     </ol>
   </section>
 
-  <section aria-labelledby="more-title">
-    <h2 id="more-title">Set it up once</h2>
+  <section id="validation" aria-labelledby="validation-title">
+    <h2 id="validation-title">Validation methods</h2>
+    <p>The CA needs proof that you control the host's name. Choose with <code>CHALLENGE</code>.</p>
+    <div class="table">
+    <table>
+      <thead><tr><th scope="col">Method</th><th scope="col">What has to be reachable</th><th scope="col">Credential on the host</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><code>http-01</code> (default)</th>
+          <td>The CA connects to the host on port 80. For Let's Encrypt that means from the Internet;
+            a private CA only needs to reach it on your LAN. The proxy route exists only during
+            validation.</td>
+          <td>None</td></tr>
+        <tr><th scope="row"><code>dns-01</code> with <code>acme-dns</code> (recommended)</th>
+          <td>Nothing reaches the host. You add a CNAME once from <code>_acme-challenge.&lt;host&gt;</code>
+            to an <a href="https://github.com/joohoi/acme-dns">acme-dns</a> server.</td>
+          <td>Can change only that one TXT record</td></tr>
+        <tr><th scope="row"><code>dns-01</code> with <code>rfc2136</code></th>
+          <td>Nothing reaches the host. It sends a signed dynamic update to your DNS server (BIND,
+            Knot, PowerDNS and others; not Windows DNS).</td>
+          <td>A TSIG key, which you can limit to <code>_acme-challenge</code> TXT records</td></tr>
+        <tr><th scope="row"><code>dns-01</code> with <code>hook</code></th>
+          <td>Nothing reaches the host. Your script adds and removes the TXT record through any DNS
+            provider's API.</td>
+          <td>Whatever your script uses</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p>Setup for each, with examples: <a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/dns-01.md">DNS-01 guide</a>.</p>
+  </section>
+
+  <section id="commands" aria-labelledby="commands-title">
+    <h2 id="commands-title">Commands</h2>
+    <p>On the host, as <code>/opt/acme-esxi/renew.sh &lt;command&gt;</code>:</p>
+    <div class="table">
+    <table>
+      <thead><tr><th scope="col">Command</th><th scope="col">What it does</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><code>renew</code></th><td>Renew if due. This is what the daily job and boot run.</td></tr>
+        <tr><th scope="row"><code>force-renew</code></th><td>Renew now, whatever the expiry.</td></tr>
+        <tr><th scope="row"><code>status</code></th><td>Show the certificate, whether it is due, the schedule and the last result.</td></tr>
+        <tr><th scope="row"><code>dry-run</code></th><td>Get a certificate from a test CA with the full configuration, and install nothing.</td></tr>
+        <tr><th scope="row"><code>selftest</code></th><td>Check the host name, tools, CA bundle, config, that the CA is reachable and, for DNS-01, that the provider answers. Changes nothing.</td></tr>
+        <tr><th scope="row"><code>revert</code></th><td>Put back the certificate that was active before the last install.</td></tr>
+        <tr><th scope="row"><code>uninstall</code></th><td>Remove the cron job and restore the certificate from before acme-esxi. Removing the VIB runs this.</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section id="security" aria-labelledby="security-title">
+    <h2 id="security-title">Security</h2>
     <ul>
-      <li><strong>Renews on time.</strong> A daily check follows the renewal date your CA suggests.</li>
-      <li><strong>Any ACME CA.</strong> Let's Encrypt, ZeroSSL, or a private one such as step-ca.</li>
-      <li><strong>Try before you trust.</strong> A dry run gets a test certificate and installs nothing.</li>
-      <li><strong>Leaves cleanly.</strong> Uninstalling restores the certificate you had before.</li>
+      <li><strong>Unsigned VIB.</strong> acme-esxi is community-supported, so installing it means
+        lowering the host's acceptance level, which also allows other unsigned VIBs. Check the
+        download against <code>SHA256SUMS</code> and its build attestation first.</li>
+      <li><strong>Nothing stays open.</strong> The outbound firewall ruleset and the HTTP-01 proxy
+        route exist only while a run needs them. The challenge server listens on localhost only and
+        answers nothing but challenge tokens.</li>
+      <li><strong>Pinned TLS.</strong> The CA and acme-dns are reached over HTTPS only (TLS 1.2 or
+        later), trusted through <code>SSL_CERT_FILE</code> and nothing else. ESXi's own
+        <code>castore.pem</code> is never touched.</li>
+      <li><strong>Secrets stay out of sight.</strong> EAB, acme-dns and TSIG secrets never appear on
+        a command line and are redacted from all output and logs.</li>
+      <li><strong>Works with <code>execInstalledOnly</code>.</strong> Everything that runs is
+        installed by the VIB, so ESXi 8's default execution policy doesn't block it.</li>
+    </ul>
+    <p>Found a security problem? Please report it privately, as described in the
+      <a href="https://github.com/NateTheSage/acme-esxi/security/policy">security policy</a>.</p>
+  </section>
+
+  <section id="docs" aria-labelledby="docs-title">
+    <h2 id="docs-title">Docs and help</h2>
+    <ul class="links">
+      <li><a href="https://github.com/NateTheSage/acme-esxi#readme">README</a>: the full reference, including every setting</li>
+      <li><a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/dns-01.md">DNS-01 setup</a>: acme-dns, RFC 2136 and hook scripts</li>
+      <li><a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/private-ca.md">Private ACME CAs</a>: step-ca, LabCA and others</li>
+      <li><a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/troubleshooting.md">Troubleshooting</a></li>
+      <li><a href="https://github.com/NateTheSage/acme-esxi/issues/new/choose">Report a bug or a test result</a></li>
+      <li><a href="https://github.com/NateTheSage/acme-esxi/blob/main/ROADMAP.md">Roadmap</a></li>
     </ul>
   </section>
-
-  <section class="warn" aria-labelledby="warn-title">
-    <h2 id="warn-title">This is a pre-release</h2>
-    <p>It passes its automated tests but hasn't been tested on a real ESXi host yet. Try it on a host you can afford to fix, and <a href="https://github.com/NateTheSage/acme-esxi/issues/new/choose">report how it went</a>, working or not.</p>
-    <p>It's made for ESXi 7.0 and 8.0. The package is unsigned, so it can't be installed on hosts with UEFI Secure Boot on.</p>
-  </section>
-
-  <section class="get" aria-labelledby="get-title">
-    <h2 id="get-title">Install it</h2>
-    <ol>
-      <li><a class="button" href="https://github.com/NateTheSage/acme-esxi/releases">Download from GitHub</a>
-        <p>Get <code>acme-esxi.vib</code> and <code>SHA256SUMS</code>, check the file against its checksum, and copy it to <code>/tmp</code> on the host.</p></li>
-      <li><p>Over SSH, allow community packages. This also allows other unsigned packages on that host.</p>
-        <pre>esxcli software acceptance set <span>--level=CommunitySupported</span></pre></li>
-      <li><p>Install it.</p>
-        <pre>esxcli software vib install -v <span>/tmp/acme-esxi.vib</span></pre></li>
-      <li><p><a href="https://github.com/NateTheSage/acme-esxi#configuration">Configure it</a>, then test your settings. This changes nothing.</p>
-        <pre>/opt/acme-esxi/renew.sh selftest</pre></li>
-      <li><p>Get your certificate.</p>
-        <pre>/opt/acme-esxi/renew.sh renew</pre></li>
-    </ol>
-  </section>
-
-  <nav aria-label="More links">
-    <a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/dns-01.md">DNS setup</a>
-    <a href="https://github.com/NateTheSage/acme-esxi/blob/main/docs/private-ca.md">Private CAs</a>
-    <a href="https://github.com/NateTheSage/acme-esxi">GitHub</a>
-    <!-- Change to https://natethesage.github.io/ once that site is live -->
-    <a href="https://github.com/NateTheSage">More by NateTheSage</a>
-  </nav>
-  <p class="small">Based on <a href="https://github.com/w2c/letsencrypt-esxi">letsencrypt-esxi</a> by Johannes Feichtner, with <a href="https://github.com/diafygi/acme-tiny">acme-tiny</a> by Daniel Roesler. Licensed under the GPLv3. An independent project, not affiliated with VMware or Let's Encrypt.</p>
 </main>
-<script src="copy.js"></script>
+
+<footer>
+  <div class="wrap">
+    <p>acme-esxi is free software under the
+      <a href="https://github.com/NateTheSage/acme-esxi/blob/main/LICENSE">GNU GPL v3</a>.
+      Originally from <a href="https://github.com/w2c/letsencrypt-esxi">w2c/letsencrypt-esxi</a>
+      by Johannes Feichtner; its ACME client is based on
+      <a href="https://github.com/diafygi/acme-tiny">acme-tiny</a> by Daniel Roesler.
+      <a href="https://github.com/NateTheSage/acme-esxi">Source on GitHub</a>.</p>
+    <p class="small">An independent project, not affiliated with or endorsed by Broadcom or VMware.
+      VMware and ESXi are trademarks of Broadcom. Let's Encrypt is a trademark of the Internet
+      Security Research Group.</p>
+  </div>
+</footer>
 </body>
 </html>

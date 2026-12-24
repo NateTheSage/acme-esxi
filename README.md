@@ -4,6 +4,8 @@
 
 `acme-esxi` is a lightweight open-source solution to automatically obtain and renew Let's Encrypt or private ACME CA certificates on standalone VMware ESXi servers. Packaged as a _VIB archive_ or _Offline Bundle_, install/upgrade/removal is possible directly via the web UI or, alternatively, with just a few SSH commands.
 
+Project page: **[natethesage.github.io/acme-esxi](https://natethesage.github.io/acme-esxi/)**
+
 > **Status: pre-release.** [v0.9.0](https://github.com/NateTheSage/acme-esxi/releases/tag/v0.9.0) is the reworked version, published for testing. It passes the automated tests (an end-to-end suite against Pebble, BIND and acme-dns, and a check of the VIB against VMware's own tools), but **has not been tested on a real ESXi host yet**. 1.0.0 follows once it has. If you try it, please [report how it went](https://github.com/NateTheSage/acme-esxi/issues/new/choose), working or not. See [ROADMAP.md](ROADMAP.md) for known limitations and planned work.
 
 Features:

@@ -41,7 +41,12 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -s sh renew.sh acme-esxi
-          shellcheck build/build.sh tests/e2e-pebble.sh tests/check-vib.sh
+          shellcheck build/build.sh tests/e2e-pebble.sh tests/check-vib.sh site/build.sh
+
+      - name: Project page builds (both variants)
+        run: |
+          sh site/build.sh "$RUNNER_TEMP/site-pre" 0.0.0 --prerelease
+          sh site/build.sh "$RUNNER_TEMP/site" 0.0.0
 
       - name: Python unit tests
         run: python3 -m unittest discover -s tests -v
@@ -217,6 +222,7 @@ jobs:
       url: https://github.com/${{ github.repository }}/releases/tag/${{ inputs.release_tag || github.ref_name }}
     permissions:
       contents: write  # publish the draft
+      actions: write   # start the site update (site.yml)
     env:
       TAG: ${{ inputs.release_tag || github.ref_name }}
       RELEASE_ID: ${{ needs.release.outputs.release_id }}
@@ -243,3 +249,10 @@ jobs:
           case "$TAG" in v0.*) set -- "$@" -F prerelease=true -f make_latest=false ;; esac
           gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" "$@" \
             --jq '"Published \(.html_url) (immutable: \(.immutable | tostring))"' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Events caused by this workflow's token start no other workflows, so
+      # the site's release trigger won't fire: start it directly.
+      - name: Update the project page
+        run: |
+          gh workflow run site.yml --repo "$GH_REPO" --ref main -f tag="$TAG" ||
+            echo "::warning::Couldn't start the site update; run the Site workflow by hand (the release itself is published)"

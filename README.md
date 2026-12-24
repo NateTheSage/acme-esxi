@@ -1,10 +1,24 @@
-*Originally a product of w2c/letsencrypt-esxi. Modified for those of us that are either unable or unwilling to expose our ESXi management interfaces to the Internet.*
+<p align="center">
+  <a href="https://natethesage.github.io/acme-esxi/"><img src="site/mark.svg" alt="acme-esxi" width="96" height="96"></a>
+</p>
 
-# Let's Encrypt for VMware ESXi
+<h1 align="center">acme-esxi</h1>
 
-`acme-esxi` is a lightweight open-source solution to automatically obtain and renew Let's Encrypt or private ACME CA certificates on standalone VMware ESXi servers. Packaged as a _VIB archive_ or _Offline Bundle_, install/upgrade/removal is possible directly via the web UI or, alternatively, with just a few SSH commands.
+<p align="center"><strong>Let's Encrypt and other ACME certificates for standalone VMware ESXi hosts, renewed automatically.</strong></p>
 
-Project page: **[natethesage.github.io/acme-esxi](https://natethesage.github.io/acme-esxi/)**
+<p align="center">
+  <a href="https://natethesage.github.io/acme-esxi/">Project page</a> ·
+  <a href="https://github.com/NateTheSage/acme-esxi/releases">Releases</a> ·
+  <a href="#installation">Install</a> ·
+  <a href="#configuration">Configure</a> ·
+  <a href="docs/troubleshooting.md">Troubleshooting</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/NateTheSage/acme-esxi/actions/workflows/ci.yml"><img src="https://github.com/NateTheSage/acme-esxi/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+</p>
+
+`acme-esxi` is a lightweight open-source solution to automatically obtain and renew Let's Encrypt or private ACME CA certificates on standalone VMware ESXi servers. Packaged as a _VIB archive_ or _Offline Bundle_, install/upgrade/removal is possible directly via the web UI or, alternatively, with just a few SSH commands. It began as [w2c/letsencrypt-esxi](https://github.com/w2c/letsencrypt-esxi), reworked for those of us who can't or won't expose our ESXi management interfaces to the Internet.
 
 > **Status: pre-release.** [v0.9.0](https://github.com/NateTheSage/acme-esxi/releases/tag/v0.9.0) is the reworked version, published for testing. It passes the automated tests (an end-to-end suite against Pebble, BIND and acme-dns, and a check of the VIB against VMware's own tools), but **has not been tested on a real ESXi host yet**. 1.0.0 follows once it has. If you try it, please [report how it went](https://github.com/NateTheSage/acme-esxi/issues/new/choose), working or not. See [ROADMAP.md](ROADMAP.md) for known limitations and planned work.
 

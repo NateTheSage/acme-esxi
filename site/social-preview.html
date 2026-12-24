@@ -1,0 +1,31 @@
+<!-- Source of social-preview.png (1280 x 640, the size GitHub and most sites
+     use for link previews). Render it with Chromium's Playwright:
+       node -e "require('playwright').chromium.launch().then(async b => { const p = await b.newPage({viewport: {width: 1280, height: 640}}); await p.goto('file://' + process.cwd() + '/site/social-preview.html'); await p.screenshot({path: 'site/social-preview.png'}); await b.close() })"
+     It names Inter and JetBrains Mono; with neither installed it falls back to
+     the system fonts, so check the result before committing it. -->
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; }
+body { width: 1280px; height: 640px; overflow: hidden; background: #14532d; color: #ecfdf3;
+  font: 500 34px/1.35 Inter, system-ui, sans-serif; display: flex; flex-direction: column; }
+main { flex: 1; display: flex; align-items: center; gap: 64px; padding: 0 96px; }
+img { width: 240px; height: 240px; border-radius: 52px; box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.16), 0 18px 40px rgba(0, 0, 0, 0.25); flex: none; }
+h1 { font: 700 112px/1 "JetBrains Mono", ui-monospace, monospace; letter-spacing: -0.03em; }
+.tag { margin-top: 26px; font-size: 38px; line-height: 1.3; color: #dcfce7; max-width: 760px; }
+ul { margin-top: 30px; padding: 0; list-style: none; display: flex; gap: 14px; }
+li { white-space: nowrap; }
+li { font: 600 24px/1 Inter, system-ui, sans-serif; padding: 11px 18px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1); border: 2px solid rgba(187, 247, 208, 0.35); color: #bbf7d0; }
+footer { height: 74px; display: flex; align-items: center; padding: 0 96px; border-top: 2px solid rgba(255, 255, 255, 0.14);
+  font: 500 26px/1 "JetBrains Mono", ui-monospace, monospace; color: #bbf7d0; background: rgba(0, 0, 0, 0.14); }
+</style></head><body>
+<main>
+  <img src="mark.svg" alt="">
+  <section>
+    <h1>acme-esxi</h1>
+    <p class="tag">Let's Encrypt and ACME certificates for standalone VMware ESXi hosts, renewed automatically.</p>
+    <ul><li>ESXi 7.0 &amp; 8.0</li><li>No inbound access</li><li>Any ACME CA</li></ul>
+  </section>
+</main>
+<footer>natethesage.github.io/acme-esxi</footer>
+</body></html>

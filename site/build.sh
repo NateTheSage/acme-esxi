@@ -29,7 +29,7 @@ if [ "$(cd "$out" && pwd)" = "$here" ]; then
   exit 1
 fi
 
-cp "$here/style.css" "$here/mark.svg" "$out/"
+cp "$here/style.css" "$here/mark.svg" "$here/social-preview.png" "$out/"
 
 # Keep one version's parts, drop the other's and the marker comments.
 if [ "$pre" = --prerelease ]; then drop=release; else drop=prerelease; fi

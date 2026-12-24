@@ -20,3 +20,9 @@ In **Settings → Environments**, create an environment named `release`:
 - **Deployment branches and tags:** "Selected branches and tags", with a branch rule `main` (the Release button runs from `main`) and a tag rule `v*.*.*` (for tags pushed by hand).
 
 Without required reviewers, the publish job runs without waiting, and GitHub creates an unprotected environment on the first run if none exists.
+
+## Site
+
+The project page at [natethesage.github.io/acme-esxi](https://natethesage.github.io/acme-esxi/) is built from `site/` by `.github/workflows/site.yml`, with download links for the newest published release (a pre-release shows the pre-release notice). It updates by itself when a release is published, and when `site/` changes on `main`; you can also run **Actions → Site → Run workflow**. To preview it, run `sh site/build.sh /tmp/site 1.2.3` (add `--prerelease` for that version) and open `/tmp/site/index.html`.
+
+One-time setup: **Settings → Pages → Build and deployment → Source: GitHub Actions**. Until then the workflow publishes nothing and says so.

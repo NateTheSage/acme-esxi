@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="acme-esxi">
+  <rect width="64" height="64" rx="14" fill="#14532d"/>
+  <rect x="12" y="14" width="40" height="9" rx="2.5" fill="#bbf7d0"/>
+  <rect x="12" y="27" width="40" height="9" rx="2.5" fill="#bbf7d0"/>
+  <circle cx="18" cy="18.5" r="1.8" fill="#14532d"/>
+  <circle cx="18" cy="31.5" r="1.8" fill="#14532d"/>
+  <path d="M27 45v-3.5a5 5 0 0 1 10 0V45" fill="none" stroke="#bbf7d0" stroke-width="3"/>
+  <rect x="24" y="44" width="16" height="11" rx="2.5" fill="#4ade80"/>
+  <circle cx="32" cy="49.5" r="1.8" fill="#14532d"/>
+</svg>
